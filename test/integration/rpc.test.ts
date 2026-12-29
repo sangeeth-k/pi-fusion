@@ -441,7 +441,7 @@ test("installed extension is discovered from another cwd, reloads, restores mode
   }
 });
 
-test("read-only explorer cannot edit or run bash", { timeout: 30000 }, async () => {
+test("read-only explorer cannot edit or run shell tools", { timeout: 30000 }, async () => {
   const root = mkdtempSync(join(os.tmpdir(), "pi-fusion readonly RPC "));
   const cwd = join(root, "workspace");
   const agentDir = join(root, "profile");
@@ -478,6 +478,7 @@ test("read-only explorer cannot edit or run bash", { timeout: 30000 }, async () 
     assert.ok(result?.details?.tools);
     assert.equal(result.details.tools.includes("edit"), false);
     assert.equal(result.details.tools.includes("bash"), false);
+    if (process.platform === "win32") assert.equal(result.details.tools.includes("powershell"), false);
   } finally {
     await rpc.close();
     rmSync(root, { recursive: true, force: true });

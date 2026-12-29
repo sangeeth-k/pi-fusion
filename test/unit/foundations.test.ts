@@ -31,20 +31,24 @@ function withTempDirectory(run: (directory: string) => void): void {
 }
 
 test("agent directory precedence, tilde expansion, and Windows paths", () => {
+  const home = join(os.tmpdir(), "pi-fusion home");
+  const ignored = join(os.tmpdir(), "ignored agent dir");
+  const custom = join(os.tmpdir(), "custom", "fusion");
+  const absolute = join(os.tmpdir(), "Prüfung 测试 dir");
   assert.equal(
-    resolveAgentDir(["--agent-dir", "~/Prüfung 测试 dir"], { PI_CODING_AGENT_DIR: "/ignored" }, "/home/test"),
-    join("/home/test", "Prüfung 测试 dir"),
+    resolveAgentDir(["--agent-dir", "~/Prüfung 测试 dir"], { PI_CODING_AGENT_DIR: ignored }, home),
+    join(home, "Prüfung 测试 dir"),
   );
   assert.equal(
-    resolveAgentDir(["--agent-dir=/custom/fusion"], { PI_CODING_AGENT_DIR: "/ignored" }, "/home/test"),
-    "/custom/fusion",
+    resolveAgentDir([`--agent-dir=${custom}`], { PI_CODING_AGENT_DIR: ignored }, home),
+    custom,
   );
   assert.equal(
-    resolveAgentDir([], { PI_CODING_AGENT_DIR: "~/profile" }, "/home/test"),
-    join("/home/test", "profile"),
+    resolveAgentDir([], { PI_CODING_AGENT_DIR: "~/profile" }, home),
+    join(home, "profile"),
   );
-  assert.equal(resolveAgentDir([], {}, "/home/test"), join("/home/test", ".pi", "agent"));
-  assert.equal(resolveAgentDir(["--agent-dir", "/tmp/Prüfung 测试 dir"], {}, "/home/test"), "/tmp/Prüfung 测试 dir");
+  assert.equal(resolveAgentDir([], {}, home), join(home, ".pi", "agent"));
+  assert.equal(resolveAgentDir(["--agent-dir", absolute], {}, home), absolute);
   assert.equal(
     resolveAgentDir(["--agent-dir", String.raw`C:\Users\Zoë\Fusion dir`], {}, String.raw`C:\Home`, path.win32),
     String.raw`C:\Users\Zoë\Fusion dir`,
