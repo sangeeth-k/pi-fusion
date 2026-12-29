@@ -45,6 +45,7 @@ const runs = [
   run("integration-default-home", ["--test", ...testFiles("integration")], {
     ...process.env,
     HOME: tempHome,
+    USERPROFILE: tempHome,
     PI_FUSION_INTEGRATION_PROFILE: "default-home",
   }),
   run("integration-agent-flag", ["--test", ...testFiles("integration")], {
