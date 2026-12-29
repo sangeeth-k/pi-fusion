@@ -1,0 +1,19 @@
+{
+  "name": "pi-fusion",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/unit/*.test.ts",
+    "test:integration": "node --test test/integration/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "test:native": "node scripts/test-native.mjs",
+    "test:live": "node scripts/test-live.mjs",
+    "install:profile": "node scripts/install.mjs"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3"
+  }
+}

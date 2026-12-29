@@ -1,0 +1,129 @@
+import { readFileSync } from "node:fs";
+import {
+  createAssistantMessageEventStream,
+} from "@earendil-works/pi-ai";
+import type {
+  AssistantMessage,
+  Model,
+  SimpleStreamOptions,
+  ToolCall,
+  TranscriptContext,
+} from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+interface ScriptResponse {
+  text?: string;
+  toolCall?: { name: string; arguments: ToolCall["arguments"]; id?: string };
+  error?: string;
+}
+
+const responseIndexes = new Map<string, number>();
+
+function scriptedResponse(provider: string): ScriptResponse {
+  const scriptPath = process.env.PI_FUSION_FAKE_SCRIPT;
+  if (!scriptPath) return { text: "fake provider response" };
+  try {
+    const parsed = JSON.parse(readFileSync(scriptPath, "utf8")) as Record<string, ScriptResponse[]>;
+    const responses = parsed[provider] ?? [];
+    const index = responseIndexes.get(provider) ?? 0;
+    responseIndexes.set(provider, index + 1);
+    return responses[index] ?? { text: "fake provider response" };
+  } catch {
+    return { text: "fake provider script is unavailable" };
+  }
+}
+
+function streamSimple(model: Model<any>, _context: TranscriptContext, _options?: SimpleStreamOptions) {
+  const stream = createAssistantMessageEventStream();
+  const response = scriptedResponse(model.provider);
+  const output: AssistantMessage = {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 4,
+      output: 6,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 10,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "pending",
+    timestamp: Date.now(),
+  };
+  stream.push({ type: "start", partial: output });
+
+  if (response.error) {
+    output.stopReason = "error";
+    output.errorMessage = response.error;
+    stream.push({ type: "error", reason: "error", error: output });
+    return stream;
+  }
+  if (response.toolCall) {
+    const call: ToolCall = {
+      type: "toolCall",
+      id: response.toolCall.id ?? `fake-${Date.now()}`,
+      name: response.toolCall.name,
+      arguments: {},
+    };
+    output.content.push(call);
+    const contentIndex = output.content.length - 1;
+    const args = JSON.stringify(response.toolCall.arguments);
+    stream.push({ type: "toolcall_start", contentIndex, partial: output });
+    call.arguments = response.toolCall.arguments;
+    stream.push({ type: "toolcall_delta", contentIndex, delta: args, partial: output });
+    stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: output });
+    output.stopReason = "toolUse";
+    stream.push({ type: "done", reason: "toolUse", message: output });
+    return stream;
+  }
+
+  const text = response.text ?? "fake provider response";
+  output.content.push({ type: "text", text: "" });
+  stream.push({ type: "text_start", contentIndex: 0, partial: output });
+  output.content[0] = { type: "text", text };
+  stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: output });
+  stream.push({ type: "text_end", contentIndex: 0, content: text, partial: output });
+  output.stopReason = "stop";
+  stream.push({ type: "done", reason: "stop", message: output });
+  return stream;
+}
+
+function providerConfig(name: string, models: Array<{ id: string; name: string; thinkingLevelMap?: Record<string, string | null> }>) {
+  return {
+    name,
+    api: "openai-completions" as const,
+    baseUrl: "http://127.0.0.1/fake",
+    apiKey: "$PI_FUSION_FAKE_KEY",
+    streamSimple,
+    models: models.map((model) => ({
+      id: model.id,
+      name: model.name,
+      reasoning: true,
+      input: ["text"] as ("text")[],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 64000,
+      maxTokens: 4096,
+      thinkingLevelMap: model.thinkingLevelMap,
+    })),
+  };
+}
+
+export default function fakeProviders(pi: ExtensionAPI): void {
+  pi.registerProvider("fake-openai-codex", providerConfig("Fake Astra", [
+    { id: "gpt-6.3-astra", name: "Fake Astra", thinkingLevelMap: { xhigh: "xhigh", max: "max" } },
+    { id: "gpt-6.2-sol", name: "Fake Sol" },
+  ]));
+  pi.registerProvider("fake-vercel-ai-gateway", providerConfig("Fake Token Pass", [
+    { id: "deepseek/deepseek-v4.1-flash", name: "Fake Token Pass" },
+  ]));
+  pi.registerProvider("fake-baseten", providerConfig("Fake Baseten", [
+    {
+      id: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      name: "Fake Baseten",
+      thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" },
+    },
+  ]));
+}
