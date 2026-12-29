@@ -24,6 +24,7 @@ import {
   type SoloPreset,
 } from "./config.ts";
 import { allowedTools, childSessionFile } from "./agents.ts";
+import { parseEffortCommand } from "./commands.ts";
 import { JobManager, type JobRecord } from "./jobs.ts";
 import { WriterLock } from "./lock.ts";
 import { appendLog } from "./log.ts";
@@ -725,12 +726,12 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       return;
     }
     if (command === "effort") {
-      const roleName = args[1];
-      const effort = args[2] as Effort;
-      if (!roleName || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)) {
+      const effortCommand = parseEffortCommand(args[1], args[2]);
+      if (!effortCommand) {
         notify(ctx, "Usage: /fusion effort <lead|sidekick|roleName> <level>", "warning");
         return;
       }
+      const { roleName, effort } = effortCommand;
       if (config.active?.mode === "fusion" && roleName === "lead") {
         config.active.lead.effort = effort;
         const resolved = await resolve(config.active.lead, ctx);

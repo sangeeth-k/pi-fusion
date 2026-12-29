@@ -15,6 +15,7 @@ interface ScriptResponse {
   text?: string;
   toolCall?: { name: string; arguments: ToolCall["arguments"]; id?: string };
   error?: string;
+  hang?: boolean;
 }
 
 const responseIndexes = new Map<string, number>();
@@ -33,7 +34,7 @@ function scriptedResponse(provider: string): ScriptResponse {
   }
 }
 
-function streamSimple(model: Model<any>, _context: TranscriptContext, _options?: SimpleStreamOptions) {
+function streamSimple(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) {
   const stream = createAssistantMessageEventStream();
   const response = scriptedResponse(model.provider);
   const output: AssistantMessage = {
@@ -61,7 +62,23 @@ function streamSimple(model: Model<any>, _context: TranscriptContext, _options?:
     stream.push({ type: "error", reason: "error", error: output });
     return stream;
   }
+  if (response.hang) {
+    const text = response.text ?? "partial fake output";
+    output.content.push({ type: "text", text });
+    stream.push({ type: "text_start", contentIndex: 0, partial: output });
+    stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: output });
+    options?.signal?.addEventListener("abort", () => {
+      output.stopReason = "aborted";
+      stream.push({ type: "error", reason: "aborted", error: output });
+    }, { once: true });
+    return stream;
+  }
   if (response.toolCall) {
+    const args = { ...response.toolCall.arguments };
+    if (args.jobId === "$first-job") {
+      const jobs = [...JSON.stringify(context.messages).matchAll(/Subagent job ([a-f0-9]+) is (?:queued|running)/g)];
+      if (jobs[0]) args.jobId = jobs[0][1];
+    }
     const call: ToolCall = {
       type: "toolCall",
       id: response.toolCall.id ?? `fake-${Date.now()}`,
@@ -70,10 +87,10 @@ function streamSimple(model: Model<any>, _context: TranscriptContext, _options?:
     };
     output.content.push(call);
     const contentIndex = output.content.length - 1;
-    const args = JSON.stringify(response.toolCall.arguments);
+    const serializedArgs = JSON.stringify(args);
     stream.push({ type: "toolcall_start", contentIndex, partial: output });
-    call.arguments = response.toolCall.arguments;
-    stream.push({ type: "toolcall_delta", contentIndex, delta: args, partial: output });
+    call.arguments = args;
+    stream.push({ type: "toolcall_delta", contentIndex, delta: serializedArgs, partial: output });
     stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: output });
     output.stopReason = "toolUse";
     stream.push({ type: "done", reason: "toolUse", message: output });
@@ -112,14 +129,14 @@ function providerConfig(name: string, models: Array<{ id: string; name: string; 
 }
 
 export default function fakeProviders(pi: ExtensionAPI): void {
-  pi.registerProvider("fake-openai-codex", providerConfig("Fake Astra", [
+  pi.registerProvider("openai-codex", providerConfig("Fake Astra", [
     { id: "gpt-6.3-astra", name: "Fake Astra", thinkingLevelMap: { xhigh: "xhigh", max: "max" } },
     { id: "gpt-6.2-sol", name: "Fake Sol" },
   ]));
-  pi.registerProvider("fake-vercel-ai-gateway", providerConfig("Fake Token Pass", [
+  pi.registerProvider("vercel-ai-gateway", providerConfig("Fake Token Pass", [
     { id: "deepseek/deepseek-v4.1-flash", name: "Fake Token Pass" },
   ]));
-  pi.registerProvider("fake-baseten", providerConfig("Fake Baseten", [
+  pi.registerProvider("baseten", providerConfig("Fake Baseten", [
     {
       id: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
       name: "Fake Baseten",

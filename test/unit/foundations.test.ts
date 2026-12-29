@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { dirname, join } from "node:path";
@@ -15,6 +15,7 @@ import {
 import { clampEffort, parseModelRef, resolveRef, supportedEfforts } from "../../src/models.ts";
 import { loadedEntryPath, projectKey, resolveAgentDir } from "../../src/paths.ts";
 import { formatFooter } from "../../src/status.ts";
+import { parseEffortCommand } from "../../src/commands.ts";
 
 const projectRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const catalogPath = process.env.PI_FUSION_CATALOG ?? join(dirname(projectRoot), "pi-notes", "catalog.json");
@@ -42,6 +43,7 @@ test("agent directory precedence, tilde expansion, and Windows paths", () => {
     join("/home/test", "profile"),
   );
   assert.equal(resolveAgentDir([], {}, "/home/test"), join("/home/test", ".pi", "agent"));
+  assert.equal(resolveAgentDir(["--agent-dir", "/tmp/Prüfung 测试 dir"], {}, "/home/test"), "/tmp/Prüfung 测试 dir");
   assert.equal(
     resolveAgentDir(["--agent-dir", String.raw`C:\Users\Zoë\Fusion dir`], {}, String.raw`C:\Home`, path.win32),
     String.raw`C:\Users\Zoë\Fusion dir`,
@@ -96,6 +98,13 @@ test("fusion defaults and merge preserve presets while clamping role policy", ()
   assert.deepEqual(config.subagents.roles.custom.tools, ["read", "edit", "bash"]);
   assert.equal(config.soloPresets[0].label, "Astra changed");
   assert.equal(config.soloPresets[0].model.effort, "high");
+  assert.equal(validateConfig({ subagents: { maxConcurrent: 0 } }).subagents.maxConcurrent, 1);
+  assert.deepEqual(
+    validateConfig({
+      subagents: { roles: { reviewer: { enabled: true, model: null, writable: false, tools: ["read", "edit", "write", "bash", "powershell"] } } },
+    }).subagents.roles.reviewer.tools,
+    ["read"],
+  );
 });
 
 test("config strips credential properties while preserving required preset keys", () => {
@@ -130,6 +139,7 @@ test("config corruption is backed up and save is atomic", () => {
     const parsed = JSON.parse(readFileSync(configPath, "utf8")) as { active: { mode: string } };
     assert.equal(parsed.active.mode, "solo");
     assert.equal(existsSync(configPath), true);
+    assert.deepEqual(readdirSync(dirname(configPath)).sort(), ["config.json", "config.json.bak-12345"]);
   });
 });
 
@@ -147,11 +157,14 @@ test("catalog model capabilities clamp effort without substituting providers", a
   assert.ok(supportedEfforts(baseten as never).includes("high"));
   assert.equal(supportedEfforts(baseten as never).includes("medium"), false);
   assert.equal(supportedEfforts(gateway as never).includes("max"), false);
+  assert.deepEqual(supportedEfforts({ provider: "fixture", id: "no-reasoning", reasoning: false }), ["off"]);
   assert.equal(clampEffort(baseten as never, "medium"), "low");
 
   const resolution = await resolveRef(
     { provider: "openai-codex", id: "gpt-6.3-astra", effort: "high" },
-    () => undefined,
+    (provider, id) => provider === "openai" && id === "gpt-6.3-astra"
+      ? { provider: "openai", id, reasoning: true }
+      : undefined,
     (provider) => provider === "openai",
   );
   assert.equal(resolution.ok, false);
@@ -187,4 +200,11 @@ test("footer formatting includes models, efforts, and job count", () => {
     }),
     "Fusion · GPT-6.3 Astra (high) @openai-codex + DeepSeek Flash (low) @deepseek · jobs 1/5",
   );
+});
+
+test("effort command parser accepts per-agent levels and rejects invalid input", () => {
+  assert.deepEqual(parseEffortCommand("explorer", "high"), { roleName: "explorer", effort: "high" });
+  assert.deepEqual(parseEffortCommand("sidekick", "low"), { roleName: "sidekick", effort: "low" });
+  assert.equal(parseEffortCommand(undefined, "high"), undefined);
+  assert.equal(parseEffortCommand("lead", "fast"), undefined);
 });

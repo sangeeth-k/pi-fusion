@@ -51,6 +51,21 @@ test("writer lock is exclusive, releases after failures, and removes stale pids"
     const recovered = second.tryAcquire(cwd, "subagent");
     assert.equal(recovered.ok, true);
     if (recovered.ok) recovered.lease.release();
+    try {
+      const thrownLease = first.tryAcquire(cwd, "throwing-job");
+      assert.equal(thrownLease.ok, true);
+      if (!thrownLease.ok) throw new Error("lock missing before throwing job");
+      try {
+        throw new Error("runner failed");
+      } finally {
+        thrownLease.lease.release();
+      }
+    } catch (error) {
+      assert.match(String(error), /runner failed/);
+    }
+    const afterError = second.tryAcquire(cwd, "after-error");
+    assert.equal(afterError.ok, true);
+    if (afterError.ok) afterError.lease.release();
     const otherCwd = path.join(root, "other");
     mkdirSync(otherCwd);
     const active = second.tryAcquire(otherCwd, "other");
@@ -174,6 +189,10 @@ test("sidekick maps credentials, rate-limit, timeout, and interruption errors", 
     const limited = await rateLimited.run(request);
     assert.match(limited.text, /rate-limited.*429/i);
     assert.match(limited.text, /No provider fallback/);
+    const forbidden = managerFor(async () => { throw Object.assign(new Error("denied"), { status: 403 }); });
+    const forbiddenResult = await forbidden.run(request);
+    assert.match(forbiddenResult.text, /403/);
+    assert.match(forbiddenResult.text, /No provider fallback/);
 
     const timeoutManager = managerFor((_text, options) => new Promise((resolve) => {
       options?.signal?.addEventListener("abort", () => resolve(result("partial work", true)), { once: true });
@@ -213,7 +232,73 @@ test("sidekick maps credentials, rate-limit, timeout, and interruption errors", 
     const resumed = await interruptedManager.run(request);
     assert.match(resumed.text, /resumed/);
     assert.equal(created, 1);
-    await Promise.all([noAuth.dispose(), rateLimited.dispose(), timeoutManager.dispose(), interruptedManager.dispose()]);
+    await Promise.all([noAuth.dispose(), rateLimited.dispose(), forbidden.dispose(), timeoutManager.dispose(), interruptedManager.dispose()]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sidekick and job logs never contain briefs, task text, or fake keys", async () => {
+  const root = mkdtempSync(path.join(temporaryDirectory(), "fusion-log-secrecy-"));
+  try {
+    const cwd = createWorkspace(root);
+    const secret = "sk-test-SECRET123456789";
+    const brief = `implement private work with ${secret}`;
+    const task = `review private work with ${secret}`;
+    const sidekick = new SidekickManager({
+      factory: {
+        async createChildAgent(spec) {
+          return {
+            async run() { return result("done"); },
+            async abort() {},
+            async dispose() {},
+            activeToolNames() { return spec.tools; },
+          };
+        },
+      },
+      lock: new WriterLock(path.join(root, "locks")),
+      logDir: path.join(root, "logs"),
+    });
+    await sidekick.run({
+      cwd,
+      piSessionId: "secret-log-session",
+      agentDir: root,
+      sessionsDir: path.join(root, "sessions"),
+      model,
+      modelRef: { provider: "fake", id: "flash", effort: "high" },
+      brief,
+      tools: ["read"],
+      trustedProject: true,
+      timeoutSec: 1,
+    });
+
+    const jobs = new JobManager({
+      maxConcurrent: 1,
+      lock: new WriterLock(path.join(root, "job-locks")),
+      logDir: path.join(root, "logs"),
+      async createRunner() {
+        return {
+          async run() { return result("done"); },
+          async abort() {},
+          async dispose() {},
+          activeToolNames() { return ["read"]; },
+        };
+      },
+    });
+    await jobs.start({
+      role: "reviewer",
+      task,
+      cwd,
+      sessionFile: path.join(root, "job.jsonl"),
+      writable: false,
+      background: false,
+    });
+    const logFile = path.join(root, "logs", `fusion-${new Date().toISOString().slice(0, 10)}.log`);
+    const contents = readFileSync(logFile, "utf8");
+    assert.equal(contents.includes(brief), false);
+    assert.equal(contents.includes(task), false);
+    assert.equal(contents.includes(secret), false);
+    await Promise.all([sidekick.dispose(), jobs.dispose()]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -323,6 +408,41 @@ test("jobs run in parallel, queue excess work, cancel independently, resume, and
     assert.equal(creates, runnerCount);
     await manager.dispose();
     assert.equal(backgroundJobs.length, 7);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a writable foreground job fails fast while another writer holds the workspace lock", async () => {
+  const root = mkdtempSync(path.join(temporaryDirectory(), "fusion-writable-job-"));
+  try {
+    const cwd = createWorkspace(root);
+    const lock = new WriterLock(path.join(root, "locks"));
+    const held = lock.tryAcquire(cwd, "sidekick");
+    assert.equal(held.ok, true);
+    let created = false;
+    const jobs = new JobManager({
+      maxConcurrent: 5,
+      lock,
+      logDir: path.join(root, "logs"),
+      async createRunner() {
+        created = true;
+        throw new Error("runner should not start while locked");
+      },
+    });
+    const result = await jobs.start({
+      role: "implementer",
+      task: "write a file",
+      cwd,
+      sessionFile: path.join(root, "implementer.jsonl"),
+      writable: true,
+      background: false,
+    });
+    assert.equal(result.job.status, "failed");
+    assert.match(result.foregroundText ?? "", /locked by sidekick/);
+    assert.equal(created, false);
+    if (held.ok) held.lease.release();
+    await jobs.dispose();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

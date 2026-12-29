@@ -196,6 +196,12 @@ export function createPiAdapter(pi: ExtensionAPI): PiAdapter {
             unsubscribe();
           }
           const messages = session.messages.slice(start);
+          const providerError = messages.find((message) => (
+            message.role === "assistant" && message.stopReason === "error"
+          ));
+          if (providerError?.role === "assistant") {
+            throw new Error(providerError.errorMessage ?? "Child provider request failed.");
+          }
           const output = messages.map(messageText).filter(Boolean).join("\n");
           for (const message of messages) addUsage(totals, readUsage(message));
           return { text: output, usage: totals, aborted: interrupted };

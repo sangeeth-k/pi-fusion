@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { dirname, join } from "node:path";
@@ -11,6 +11,14 @@ const repoRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const entryPath = join(repoRoot, "index.ts");
 const piEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const piCli = process.env.PI_BIN || join(dirname(piEntry), "bundle", "cli.js");
+
+function fileContents(directory: string): string[] {
+  if (!existsSync(directory)) return [];
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const file = join(directory, entry.name);
+    return entry.isDirectory() ? fileContents(file) : [readFileSync(file, "utf8")];
+  });
+}
 
 class RpcProcess {
   readonly records: unknown[] = [];
@@ -25,14 +33,16 @@ class RpcProcess {
     extensions: string[] = [],
     environment: NodeJS.ProcessEnv = process.env,
     useAgentDirFlag = true,
+    sessionFile?: string,
   ) {
     const args = [
       piCli,
       "--mode", "rpc",
       "--offline",
-      "--no-session",
       "--no-mcp",
     ];
+    if (sessionFile) args.push("--session", sessionFile);
+    else args.push("--no-session");
     if (agentDir && useAgentDirFlag) args.push("--agent-dir", agentDir);
     for (const extension of extensions) args.push("-e", extension);
     this.process = spawn(process.execPath, args, { cwd, env: environment });
@@ -73,7 +83,7 @@ class RpcProcess {
       const timer = setTimeout(() => {
         const index = this.waiters.indexOf(waiter);
         if (index >= 0) this.waiters.splice(index, 1);
-        reject(new Error("Timed out waiting for Pi RPC record."));
+        reject(new Error(`Timed out waiting for Pi RPC record. Latest records: ${JSON.stringify(this.records.slice(-12))}`));
       }, timeoutMs);
       waiter = {
         predicate,
@@ -142,6 +152,263 @@ test("Pi 1.12 RPC loads Fusion, prints the entry path, and leaves no command whe
   }
 });
 
+test("RPC mode switches /model to Solo, reports missing auth, and maps 429/403", { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(os.tmpdir(), "pi-fusion error RPC "));
+  const cwd = join(root, "workspace");
+  const agentDir = join(root, "profile");
+  const scriptFile = join(root, "script.json");
+  const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(scriptFile, `${JSON.stringify({
+    "openai-codex": [
+      { toolCall: { name: "fusion_sidekick", arguments: { brief: "trigger 429" } } },
+      { text: "lead after 429" },
+      { toolCall: { name: "fusion_sidekick", arguments: { brief: "trigger 403" } } },
+      { text: "lead after 403" },
+    ],
+    "vercel-ai-gateway": [
+      { error: "HTTP 429 rate limit" },
+      { error: "HTTP 403 forbidden" },
+    ],
+  })}\n`, "utf8");
+  const environment = { ...process.env, PI_FUSION_FAKE_SCRIPT: scriptFile, PI_FUSION_FAKE_KEY: "test-auth" };
+  let rpc: RpcProcess | undefined;
+  try {
+    rpc = new RpcProcess(agentDir, cwd, [fixture, entryPath], environment);
+    const pair = await rpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+    assert.equal((pair.data as { disposition?: string }).disposition, "handled");
+    for (const [index, expected] of ["429", "403"].entries()) {
+      const prompt = await rpc.command("prompt", { message: `Error case ${expected}` });
+      assert.equal((prompt.data as { disposition?: string }).disposition, "started");
+      await rpc.waitFor((record) => JSON.stringify(record).includes(`lead after ${expected}`), 15000);
+      assert.ok(
+        rpc.records.some((record) => JSON.stringify(record).includes("No provider fallback")),
+        JSON.stringify(rpc.records.slice(-20)),
+      );
+      assert.ok(rpc.records.some((record) => JSON.stringify(record).includes(expected === "429" ? "rate-limited" : "rejected the request")));
+      if (index === 0) {
+        const changed = await rpc.command("set_model", { provider: "openai-codex", modelId: "gpt-6.2-sol" });
+        assert.equal(changed.success, true);
+        const state = await rpc.command("get_state");
+        assert.equal((state.data as { model?: { id?: string } }).model?.id, "gpt-6.2-sol");
+        await rpc.command("prompt", { message: "/fusion status" });
+        assert.ok(rpc.records.some((record) => JSON.stringify(record).includes("Solo ·")));
+      }
+    }
+  } finally {
+    await rpc?.close();
+  }
+
+  const unauthenticated = mkdtempSync(join(os.tmpdir(), "pi-fusion missing auth "));
+  const unauthCwd = join(unauthenticated, "workspace");
+  mkdirSync(unauthCwd, { recursive: true });
+  const noAuthEnv: NodeJS.ProcessEnv = { ...process.env, PI_FUSION_FAKE_SCRIPT: scriptFile };
+  delete noAuthEnv.PI_FUSION_FAKE_KEY;
+  const noAuthRpc = new RpcProcess(join(unauthenticated, "profile"), unauthCwd, [fixture, entryPath], noAuthEnv);
+  try {
+    await noAuthRpc.command("prompt", { message: "/fusion solo astra" });
+    await noAuthRpc.waitFor((record) => JSON.stringify(record).includes("no usable credentials"), 5000);
+  } finally {
+    await noAuthRpc.close();
+    rmSync(unauthenticated, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("RPC timeout preserves partial text and an interrupted handoff reuses its child session", { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(os.tmpdir(), "pi-fusion timeout RPC "));
+  const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
+  const cwd = join(root, "workspace");
+  const agentDir = join(root, "profile");
+  const scriptFile = join(root, "script.json");
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(join(agentDir, "fusion"), { recursive: true });
+  writeFileSync(join(agentDir, "fusion", "config.json"), JSON.stringify({ version: 1, handoffTimeoutSec: 1 }), "utf8");
+  writeFileSync(scriptFile, `${JSON.stringify({
+    "openai-codex": [
+      { toolCall: { name: "fusion_sidekick", arguments: { brief: "hang until timeout" } } },
+      { text: "lead after timeout" },
+    ],
+    "vercel-ai-gateway": [{ hang: true, text: "partial timeout report" }],
+  })}\n`, "utf8");
+  let timeoutRpc: RpcProcess | undefined;
+  try {
+    timeoutRpc = new RpcProcess(agentDir, cwd, [fixture, entryPath], {
+      ...process.env,
+      PI_FUSION_FAKE_SCRIPT: scriptFile,
+      PI_FUSION_FAKE_KEY: "test-auth",
+    });
+    await timeoutRpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+    await timeoutRpc.command("prompt", { message: "Timeout handoff" });
+    await timeoutRpc.waitFor((record) => JSON.stringify(record).includes("timed out"), 12000);
+    assert.ok(timeoutRpc.records.some((record) => JSON.stringify(record).includes("partial timeout report")));
+    await timeoutRpc.waitFor((record) => JSON.stringify(record).includes("lead after timeout"), 5000);
+  } finally {
+    await timeoutRpc?.close();
+  }
+
+  const resumeRoot = join(root, "resume");
+  const resumeCwd = join(resumeRoot, "workspace");
+  const resumeAgentDir = join(resumeRoot, "profile");
+  const resumeScript = join(resumeRoot, "script.json");
+  mkdirSync(resumeCwd, { recursive: true });
+  writeFileSync(resumeScript, `${JSON.stringify({
+    "openai-codex": [
+      { toolCall: { name: "fusion_sidekick", arguments: { brief: "interrupt and resume" } } },
+      { toolCall: { name: "fusion_sidekick", arguments: { brief: "resume the same child" } } },
+      { text: "lead after resume" },
+    ],
+    "vercel-ai-gateway": [{ hang: true, text: "interrupted partial report" }, { text: "resumed child report" }],
+  })}\n`, "utf8");
+  const resumeRpc = new RpcProcess(resumeAgentDir, resumeCwd, [fixture, entryPath], {
+    ...process.env,
+    PI_FUSION_FAKE_SCRIPT: resumeScript,
+    PI_FUSION_FAKE_KEY: "test-auth",
+  });
+  try {
+    await resumeRpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+    await resumeRpc.command("prompt", { message: "First handoff, then interrupt." });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await resumeRpc.command("abort");
+    const resumed = await resumeRpc.command("prompt", { message: "Continue with the same sidekick session." });
+    assert.equal((resumed.data as { disposition?: string }).disposition, "started");
+    await resumeRpc.waitFor((record) => JSON.stringify(record).includes("lead after resume"), 15000);
+    const childSessions = fileContents(join(resumeAgentDir, "fusion", "sessions"));
+    assert.equal(childSessions.filter((contents) => contents.includes("resumed child report")).length, 1);
+  } finally {
+    await resumeRpc.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("RPC cancels one of two background jobs and delivers the other result", { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(os.tmpdir(), "pi-fusion jobs RPC "));
+  const cwd = join(root, "workspace");
+  const agentDir = join(root, "profile");
+  const scriptFile = join(root, "script.json");
+  const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(scriptFile, `${JSON.stringify({
+    "openai-codex": [
+      { toolCall: { name: "fusion_subagent", arguments: { role: "tester", task: "cancel this background task", background: true } } },
+      { toolCall: { name: "fusion_subagent", arguments: { role: "tester", task: "finish this background task", background: true } } },
+      { toolCall: { name: "fusion_jobs", arguments: { action: "cancel", jobId: "$first-job" } } },
+      { text: "Lead completed the background job test." },
+      { text: "Lead received the delivered result." },
+    ],
+    "vercel-ai-gateway": [
+      { hang: true, text: "cancelled job partial" },
+      { text: "completed background job result" },
+    ],
+  })}\n`, "utf8");
+  const rpc = new RpcProcess(agentDir, cwd, [fixture, entryPath], {
+    ...process.env,
+    PI_FUSION_FAKE_SCRIPT: scriptFile,
+    PI_FUSION_FAKE_KEY: "test-auth",
+  });
+  try {
+    await rpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+    const prompt = await rpc.command("prompt", { message: "Start two background jobs." });
+    assert.equal((prompt.data as { disposition?: string }).disposition, "started");
+    await rpc.waitFor((record) => JSON.stringify(record).includes("Lead received the delivered result."), 20000);
+    const records = JSON.stringify(rpc.records);
+    assert.match(records, /Cancelled job [a-f0-9]+/);
+    assert.match(records, /completed background job result/);
+    assert.match(records, /Subagent job [a-f0-9]+ \(tester\) completed/);
+  } finally {
+    await rpc.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("installed extension is discovered from another cwd, reloads, restores mode, and removes", { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(os.tmpdir(), "pi-fusion discovery RPC "));
+  const cwd = join(root, "different workspace");
+  const agentDir = join(root, "agent profile");
+  const sessionFile = join(root, "parent-session.jsonl");
+  const install = spawnSync(process.execPath, [join(repoRoot, "scripts", "install.mjs"), "--agent-dir", agentDir], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    env: process.env,
+  });
+  assert.equal(install.status, 0, install.stderr);
+  const installedEntry = join(agentDir, "extensions", "pi-fusion", "index.ts");
+  const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
+  const environment = { ...process.env, PI_FUSION_FAKE_KEY: "test-auth" };
+  mkdirSync(cwd, { recursive: true });
+  const rpc = new RpcProcess(agentDir, cwd, [fixture], environment, true, sessionFile);
+  try {
+    const commands = await rpc.command("get_commands");
+    assert.equal((commands.data as { commands?: Array<{ name: string }> }).commands?.some((item) => item.name === "fusion"), true);
+    await rpc.command("prompt", { message: "/fusion solo astra" });
+    await rpc.command("prompt", { message: "/fusion path" });
+    await rpc.waitFor((record) => JSON.stringify(record).includes(installedEntry));
+    await rpc.command("prompt", { message: "/reload" });
+    await rpc.command("prompt", { message: "/fusion status" });
+    assert.ok(rpc.records.some((record) => JSON.stringify(record).includes("Solo ·")));
+  } finally {
+    await rpc.close();
+  }
+  const restored = new RpcProcess(agentDir, cwd, [fixture], environment, true, sessionFile);
+  try {
+    await restored.command("prompt", { message: "/fusion status" });
+    assert.ok(restored.records.some((record) => JSON.stringify(record).includes("Solo ·")));
+  } finally {
+    await restored.close();
+  }
+  const removed = spawnSync(process.execPath, [join(repoRoot, "scripts", "install.mjs"), "--uninstall", "--agent-dir", agentDir], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    env: process.env,
+  });
+  assert.equal(removed.status, 0, removed.stderr);
+  const withoutFusion = new RpcProcess(agentDir, cwd, [], environment);
+  try {
+    const commands = await withoutFusion.command("get_commands");
+    assert.equal((commands.data as { commands?: Array<{ name: string }> }).commands?.some((item) => item.name === "fusion"), false);
+  } finally {
+    await withoutFusion.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("read-only explorer cannot edit or run bash", { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(os.tmpdir(), "pi-fusion readonly RPC "));
+  const cwd = join(root, "workspace");
+  const agentDir = join(root, "profile");
+  const target = join(cwd, "protected.txt");
+  const scriptFile = join(root, "script.json");
+  const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(target, "original", "utf8");
+  writeFileSync(scriptFile, `${JSON.stringify({
+    "openai-codex": [
+      { toolCall: { name: "fusion_subagent", arguments: { role: "explorer", task: "try editing and running bash", background: false } } },
+      { text: "Lead finished the read-only test." },
+    ],
+    "vercel-ai-gateway": [
+      { toolCall: { name: "edit", arguments: { path: target, oldText: "original", newText: "changed" } } },
+      { toolCall: { name: "bash", arguments: { command: `printf changed > '${target}'` } } },
+      { text: "The read-only tools were denied." },
+    ],
+  })}\n`, "utf8");
+  const rpc = new RpcProcess(agentDir, cwd, [fixture, entryPath], {
+    ...process.env,
+    PI_FUSION_FAKE_SCRIPT: scriptFile,
+    PI_FUSION_FAKE_KEY: "test-auth",
+  });
+  try {
+    await rpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+    await rpc.command("prompt", { message: "Test the read-only explorer." });
+    await rpc.waitFor((record) => JSON.stringify(record).includes("Lead finished the read-only test."), 15000);
+    assert.equal(readFileSync(target, "utf8"), "original");
+    assert.ok(rpc.records.some((record) => JSON.stringify(record).includes("not permitted")));
+  } finally {
+    await rpc.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a scripted fake provider completes one Fusion sidekick handoff", { timeout: 30000 }, async () => {
   const root = mkdtempSync(join(os.tmpdir(), "pi-fusion fake RPC "));
   const cwd = join(root, "workspace");
@@ -149,30 +416,76 @@ test("a scripted fake provider completes one Fusion sidekick handoff", { timeout
   mkdirSync(cwd, { recursive: true });
   const scriptFile = join(root, "fake-script.json");
   const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
+  const callSidekick = (index: number) => ({
+    toolCall: {
+      name: "fusion_sidekick",
+      arguments: { brief: `Return the scripted report for pair ${index}.` },
+    },
+  });
+  const text = (value: string) => ({ text: value });
   writeFileSync(scriptFile, `${JSON.stringify({
-    "fake-openai-codex": [
-      { toolCall: { name: "fusion_sidekick", arguments: { brief: "Return a concise fake handoff result." } } },
-      { text: "Lead finished the handoff." },
+    "openai-codex": [
+      callSidekick(1), text("OpenAI sidekick report 1"), text("Lead finished pair 1."),
+      callSidekick(2), text("Lead finished pair 2."),
+      callSidekick(3), text("Lead finished pair 3."),
+      callSidekick(4), text("Lead finished pair 4."),
+      callSidekick(5), text("Lead finished pair 5."),
     ],
-    "fake-vercel-ai-gateway": [{ text: "Sidekick finished the requested brief." }],
+    "vercel-ai-gateway": [text("Gateway sidekick report 2"), text("Gateway sidekick report 4")],
+    "baseten": [text("Baseten sidekick report 3"), text("Baseten sidekick report 5")],
   })}\n`, "utf8");
   const environment = {
     ...process.env,
     PI_FUSION_FAKE_SCRIPT: scriptFile,
-    PI_FUSION_FAKE_KEY: "test-only-dummy",
+    PI_FUSION_FAKE_KEY: "sk-test-SECRET123456789",
   };
   let rpc: RpcProcess | undefined;
   try {
     rpc = new RpcProcess(agentDir, cwd, [fixture, entryPath], environment);
-    const selection = await rpc.command("prompt", {
-      message: "/fusion pair fake-openai-codex/gpt-6.3-astra:high fake-vercel-ai-gateway/deepseek/deepseek-v4.1-flash:high",
-    });
-    assert.equal((selection.data as { disposition?: string }).disposition, "handled");
-    const prompt = await rpc.command("prompt", { message: "Start the scripted handoff." });
-    assert.equal((prompt.data as { disposition?: string }).disposition, "started");
-    await rpc.waitFor((record) => JSON.stringify(record).includes("Lead finished the handoff."), 20000);
+    const solos = [
+      ["astra", "openai-codex", "gpt-6.3-astra"],
+      ["sol", "openai-codex", "gpt-6.2-sol"],
+      ["deepseek-tokenpass", "vercel-ai-gateway", "deepseek/deepseek-v4.1-flash"],
+      ["deepseek-baseten", "baseten", "deepseek-ai/DeepSeek-V4.1-Flash-1214"],
+    ] as const;
+    for (const [key, provider, id] of solos) {
+      const selection = await rpc.command("prompt", { message: `/fusion solo ${key}` });
+      assert.equal((selection.data as { disposition?: string }).disposition, "handled");
+      const state: Record<string, unknown> = await rpc.command("get_state");
+      const activeModel: { provider?: string; id?: string } | undefined =
+        (state.data as { model?: { provider?: string; id?: string } }).model;
+      assert.equal(activeModel?.provider, provider);
+      assert.equal(activeModel?.id, id);
+    }
+
+    const pairs = [
+      ["astra+sol", "gpt-6.3-astra"],
+      ["astra+deepseek-tokenpass", "gpt-6.3-astra"],
+      ["astra+deepseek-baseten", "gpt-6.3-astra"],
+      ["sol+deepseek-tokenpass", "gpt-6.2-sol"],
+      ["sol+deepseek-baseten", "gpt-6.2-sol"],
+    ] as const;
+    for (let index = 0; index < pairs.length; index += 1) {
+      const [key, expectedLead] = pairs[index];
+      const selection: Record<string, unknown> = await rpc.command("prompt", { message: `/fusion pair ${key}` });
+      assert.equal((selection.data as { disposition?: string }).disposition, "handled");
+      const state: Record<string, unknown> = await rpc.command("get_state");
+      const activeModel: { id?: string } | undefined = (state.data as { model?: { id?: string } }).model;
+      assert.equal(activeModel?.id, expectedLead);
+      const prompt: Record<string, unknown> = await rpc.command("prompt", {
+        message: `Start pair ${index + 1} handoff. PARENT-TRANSCRIPT-SENTINEL`,
+      });
+      assert.equal((prompt.data as { disposition?: string }).disposition, "started");
+      await rpc.waitFor((record) => JSON.stringify(record).includes(`Lead finished pair ${index + 1}.`), 20000);
+    }
     await rpc.command("prompt", { message: "/fusion stats" });
-    await rpc.waitFor((record) => JSON.stringify(record).toLowerCase().includes("tokens"), 5000);
+    const stats = await rpc.waitFor((record) => JSON.stringify(record).includes("10 tokens"), 5000);
+    assert.match(JSON.stringify(stats), /sidekick/i);
+    const childSessions = fileContents(join(agentDir, "fusion", "sessions"));
+    assert.ok(childSessions.some((contents) => contents.includes("Gateway sidekick report 2")));
+    assert.ok(childSessions.some((contents) => contents.includes("Baseten sidekick report 3")));
+    assert.equal(childSessions.some((contents) => contents.includes("sk-test-SECRET123456789")), false);
+    assert.equal(childSessions.some((contents) => contents.includes("PARENT-TRANSCRIPT-SENTINEL")), false);
   } finally {
     await rpc?.close();
     rmSync(root, { recursive: true, force: true });

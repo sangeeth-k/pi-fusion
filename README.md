@@ -73,7 +73,7 @@ npm run test:native
 FUSION_LIVE=1 npm run test:live
 ```
 
-The integration suite uses Pi RPC mode and test-only fake providers. Set `PI_BIN` to the resolved Pi CLI JavaScript entry point when testing a non-default installation. Live tests require provider credentials and never print their values.
+The integration suite uses Pi RPC mode and test-only scripted `streamSimple` providers registered under the built-in `openai-codex`, `vercel-ai-gateway`, and `baseten` IDs. Pi 1.12 accepts these registrations with a replacement model list, so the default preset IDs can be exercised without live credentials. Set `PI_BIN` to the resolved Pi CLI JavaScript entry point when testing a non-default installation. Live tests require provider credentials and never print their values.
 
 ## Support matrix
 

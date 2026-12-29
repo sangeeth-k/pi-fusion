@@ -126,7 +126,6 @@ export class SidekickManager {
         model: request.model.id,
         durationMs,
         usage: result.usage,
-        brief: brief,
         briefLength: digest.length,
         briefSha256: digest.sha256,
         aborted: result.aborted || interrupted || timedOut,
@@ -178,7 +177,7 @@ export class SidekickManager {
         model: request.model.id,
         durationMs,
         errorKind: status === 429 ? "rate-limit" : status === 403 ? "forbidden" : interrupted ? "interrupted" : "error",
-        error: message,
+        error: redact(message),
         briefLength: digest.length,
         briefSha256: digest.sha256,
       });

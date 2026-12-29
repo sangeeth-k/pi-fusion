@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { ChildAgent, ChildAgentFactory, ChildRunResult } from "./runtime-types.ts";
 import type { WriterLock, LockLease } from "./lock.ts";
-import { appendLog } from "./log.ts";
+import { appendLog, redact, textDigest } from "./log.ts";
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
@@ -140,7 +140,14 @@ export class JobManager {
       return { job: cloneView(job), foregroundText: job.error };
     }
     this.queue.push(job.id);
-    appendLog(this.options.logDir, { event: "job.queued", jobId: job.id, role: job.role, task: job.task });
+    const taskDigest = textDigest(job.task);
+    appendLog(this.options.logDir, {
+      event: "job.queued",
+      jobId: job.id,
+      role: job.role,
+      taskLength: taskDigest.length,
+      taskSha256: taskDigest.sha256,
+    });
     this.pump();
     if (input.background) return { job: cloneView(job) };
     const finished = await completion;
@@ -173,7 +180,14 @@ export class JobManager {
       job.resolveCompletion = resolveCompletion;
     });
     this.queue.push(job.id);
-    appendLog(this.options.logDir, { event: "job.resumed", jobId: job.id, role: job.role, task: message });
+    const taskDigest = textDigest(message);
+    appendLog(this.options.logDir, {
+      event: "job.resumed",
+      jobId: job.id,
+      role: job.role,
+      taskLength: taskDigest.length,
+      taskSha256: taskDigest.sha256,
+    });
     this.pump();
     return cloneView(job);
   }
@@ -280,7 +294,7 @@ export class JobManager {
         event: job.status === "failed" ? "job.failed" : "job.cancelled",
         jobId: job.id,
         role: job.role,
-        error: job.error,
+        error: redact(job.error),
       });
     } finally {
       job.lease?.release();
