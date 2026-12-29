@@ -50,7 +50,7 @@ export async function resolveRef(
     return {
       ok: false,
       reason: "no-auth",
-      hint: `Provider ${ref.provider} has no credentials; run /login ${ref.provider}.`,
+      hint: `Provider ${ref.provider} has no usable credentials; run /login ${ref.provider}.`,
     };
   }
   const model = findModel(ref.provider, ref.id);

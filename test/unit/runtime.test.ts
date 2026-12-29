@@ -5,8 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import { JobManager } from "../../src/jobs.ts";
 import { WriterLock } from "../../src/lock.ts";
-import { appendLog, redact } from "../../src/log.ts";
+import { appendLog, redact, textDigest } from "../../src/log.ts";
 import { SidekickManager } from "../../src/sidekick.ts";
+import { bindToolExecution } from "../../src/tool-execution.ts";
 import type { ChildAgent, ChildAgentSpec, ChildRunOptions, ChildRunResult } from "../../src/runtime-types.ts";
 import type { ModelLike } from "../../src/models.ts";
 import { projectKey } from "../../src/paths.ts";
@@ -94,14 +95,46 @@ test("log redaction masks token formats and never stores prompt bodies", () => {
   try {
     const dir = path.join(root, "logs");
     const brief = `do not retain ${secret} or all parent transcript text`;
-    const file = appendLog(dir, { event: "handoff", brief, provider: "fake" }, new Date("2025-01-02T03:04:05.000Z"), { DEMO_SECRET: secret });
+    const briefSha256 = textDigest(brief).sha256;
+    const file = appendLog(
+      dir,
+      { event: "handoff", brief, briefSha256, provider: "fake" },
+      new Date("2025-01-02T03:04:05.000Z"),
+      { DEMO_SECRET: secret },
+    );
     const contents = readFileSync(file, "utf8");
     assert.equal(contents.includes(brief), false);
     assert.equal(contents.includes(secret), false);
+    assert.match(briefSha256, /^[a-f0-9]{64}$/);
+    assert.ok(contents.includes(briefSha256));
     assert.equal(contents.includes("sha256"), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("tool execution binding forwards Pi's signal and returns interrupted results", async () => {
+  const controller = new AbortController();
+  const context = { cwd: "workspace" } as never;
+  const execute = bindToolExecution(
+    async (_params: { brief: string }, invocation) => {
+      assert.equal(invocation.signal, controller.signal);
+      assert.equal(invocation.ctx, context);
+      const interrupted = invocation.signal?.aborted ?? false;
+      return { text: interrupted ? "interrupted" : "completed", isError: interrupted };
+    },
+    (toolResult) => ({
+      content: [{ type: "text" as const, text: toolResult.text }],
+      details: undefined,
+      isError: toolResult.isError,
+    }),
+  );
+  controller.abort();
+  const result = await execute("call-1", { brief: "stop" }, controller.signal, undefined, context);
+  const content = result.content[0];
+  assert.ok(content && content.type === "text");
+  assert.equal(content.text, "interrupted");
+  assert.equal(result.isError, true);
 });
 
 test("sidekick reuses one child session and sends only the brief", async () => {

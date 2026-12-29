@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import {
   createAssistantMessageEventStream,
 } from "@earendil-works/pi-ai";
@@ -16,19 +16,24 @@ interface ScriptResponse {
   toolCall?: { name: string; arguments: ToolCall["arguments"]; id?: string };
   error?: string;
   hang?: boolean;
+  match?: string;
 }
 
 const responseIndexes = new Map<string, number>();
 
-function scriptedResponse(provider: string): ScriptResponse {
+function scriptedResponse(provider: string, context: TranscriptContext): ScriptResponse {
   const scriptPath = process.env.PI_FUSION_FAKE_SCRIPT;
   if (!scriptPath) return { text: "fake provider response" };
   try {
     const parsed = JSON.parse(readFileSync(scriptPath, "utf8")) as Record<string, ScriptResponse[]>;
     const responses = parsed[provider] ?? [];
+    const transcript = JSON.stringify(context.messages.slice(-1));
+    const matched = responses.find((item) => item.match && transcript.includes(item.match));
+    if (matched) return matched;
+    const queued = responses.filter((item) => !item.match);
     const index = responseIndexes.get(provider) ?? 0;
     responseIndexes.set(provider, index + 1);
-    return responses[index] ?? { text: "fake provider response" };
+    return queued[index] ?? { text: "fake provider response" };
   } catch {
     return { text: "fake provider script is unavailable" };
   }
@@ -36,7 +41,10 @@ function scriptedResponse(provider: string): ScriptResponse {
 
 function streamSimple(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) {
   const stream = createAssistantMessageEventStream();
-  const response = scriptedResponse(model.provider);
+  if (process.env.PI_FUSION_FAKE_TRACE) {
+    appendFileSync(process.env.PI_FUSION_FAKE_TRACE, `${model.provider}/${model.id}\n`, "utf8");
+  }
+  const response = scriptedResponse(model.provider, context);
   const output: AssistantMessage = {
     role: "assistant",
     content: [],
@@ -67,10 +75,12 @@ function streamSimple(model: Model<any>, context: TranscriptContext, options?: S
     output.content.push({ type: "text", text });
     stream.push({ type: "text_start", contentIndex: 0, partial: output });
     stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: output });
-    options?.signal?.addEventListener("abort", () => {
+    const abort = () => {
       output.stopReason = "aborted";
       stream.push({ type: "error", reason: "aborted", error: output });
-    }, { once: true });
+    };
+    if (options?.signal?.aborted) abort();
+    else options?.signal?.addEventListener("abort", abort, { once: true });
     return stream;
   }
   if (response.toolCall) {
@@ -113,7 +123,7 @@ function providerConfig(name: string, models: Array<{ id: string; name: string; 
     name,
     api: "openai-completions" as const,
     baseUrl: "http://127.0.0.1/fake",
-    apiKey: "$PI_FUSION_FAKE_KEY",
+    apiKey: process.env.PI_FUSION_FAKE_KEY ?? "$PI_FUSION_FAKE_KEY",
     streamSimple,
     models: models.map((model) => ({
       id: model.id,

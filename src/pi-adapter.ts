@@ -13,6 +13,7 @@ import type { Model } from "@earendil-works/pi-ai/compat";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type {
   AgentSession,
+  AgentToolResult,
   ExtensionAPI,
   ExtensionContext,
   ExtensionToolContext,
@@ -28,6 +29,8 @@ import type {
   ToolResult,
   UsageTotals,
 } from "./runtime-types.ts";
+import { providerHasAuth } from "./provider-auth.ts";
+import { bindToolExecution } from "./tool-execution.ts";
 
 export interface PiAdapter {
   getAgentDir(): string;
@@ -85,10 +88,10 @@ function messageText(message: unknown): string {
     .join("");
 }
 
-function buildToolResult(result: ToolResult) {
+function buildToolResult(result: ToolResult): AgentToolResult {
   return {
     content: [{ type: "text" as const, text: result.text }],
-    details: result.details,
+    details: result.details as AgentToolResult["details"],
     isError: result.isError ?? false,
   };
 }
@@ -97,13 +100,17 @@ export function createPiAdapter(pi: ExtensionAPI): PiAdapter {
   return {
     getAgentDir,
     listAvailableModels(context) {
-      return context.modelRegistry.getAvailable();
+      try {
+        return context.modelRegistry.getAvailable();
+      } catch {
+        return [];
+      }
     },
     findModel(context, provider, id) {
       return context.modelRegistry.find(provider, id);
     },
     async hasAuth(context, provider) {
-      return Boolean(await context.modelRegistry.getProviderAuth(provider));
+      return providerHasAuth(context.modelRegistry, provider);
     },
     supportedEfforts(model) {
       return getSupportedThinkingLevels(asModel(model)) as Effort[];
@@ -111,6 +118,9 @@ export function createPiAdapter(pi: ExtensionAPI): PiAdapter {
     async createChildAgent(spec, context) {
       if (!context) throw new Error("Child agent context is unavailable.");
       const extensionContext = context as ExtensionContext;
+      if (!(await providerHasAuth(extensionContext.modelRegistry, spec.model.provider))) {
+        throw new Error(`Provider ${spec.model.provider} has no usable credentials; run /login ${spec.model.provider}.`);
+      }
       const runtime = await ModelRuntime.create({
         authPath: path.join(spec.agentDir, "auth.json"),
         refreshOnCreate: false,
@@ -174,6 +184,10 @@ export function createPiAdapter(pi: ExtensionAPI): PiAdapter {
           const start = session.messages.length;
           const totals: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
           let interrupted = options?.signal?.aborted ?? false;
+          if (interrupted) {
+            await session.abort();
+            return { text: "", usage: totals, aborted: true };
+          }
           const onAbort = () => {
             interrupted = true;
             void session.abort();
@@ -185,8 +199,8 @@ export function createPiAdapter(pi: ExtensionAPI): PiAdapter {
               options?.onProgress?.("Starting agent turn");
             }
           });
-          if (interrupted) void session.abort();
           options?.signal?.addEventListener("abort", onAbort, { once: true });
+          if (options?.signal?.aborted) onAbort();
           try {
             await session.prompt(text);
           } catch (error) {
@@ -240,30 +254,35 @@ export function createPiAdapter(pi: ExtensionAPI): PiAdapter {
         label: "Fusion sidekick",
         description: "Delegate implementation work to the persistent Fusion sidekick.",
         parameters: sidekickParameters,
-        execute: async (_toolCallId, params, context) => {
-          const result = await handlers.sidekick(params.brief, context);
-          return buildToolResult(result);
-        },
+        execute: bindToolExecution(
+          (params: { brief: string }, invocation) => handlers.sidekick(params.brief, invocation),
+          buildToolResult,
+        ),
       };
       const subagent: ToolDefinition<typeof subagentParameters> = {
         name: "fusion_subagent",
         label: "Fusion subagent",
         description: "Start a focused explorer, tester, reviewer, or configured custom subagent.",
         parameters: subagentParameters,
-        execute: async (_toolCallId, params, context) => {
-          const result = await handlers.subagent(params.role, params.task, params.background ?? false, context);
-          return buildToolResult(result);
-        },
+        execute: bindToolExecution(
+          (params: { role: string; task: string; background?: boolean }, invocation) => (
+            handlers.subagent(params.role, params.task, params.background ?? false, invocation)
+          ),
+          buildToolResult,
+        ),
       };
       const jobs: ToolDefinition<typeof jobsParameters> = {
         name: "fusion_jobs",
         label: "Fusion jobs",
         description: "List, inspect, cancel, or resume subagent jobs.",
         parameters: jobsParameters,
-        execute: async (_toolCallId, params) => {
-          const result = await handlers.jobs(params.action, params.jobId, params.message);
-          return buildToolResult(result);
-        },
+        execute: bindToolExecution(
+          (
+            params: { action: "list" | "status" | "cancel" | "resume"; jobId?: string; message?: string },
+            invocation,
+          ) => handlers.jobs(params.action, params.jobId, params.message, invocation),
+          buildToolResult,
+        ),
       };
       return [sidekick, subagent, jobs];
     },

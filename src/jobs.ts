@@ -44,6 +44,9 @@ interface InternalJob extends JobRecord {
   controller?: AbortController;
   runner?: ChildAgent;
   lease?: LockLease;
+  parentSignal?: AbortSignal;
+  parentAbort?: () => void;
+  onProgress?: (message: string) => void;
   resolveCompletion(result: JobRecord): void;
   completion: Promise<JobRecord>;
   nextInput: string;
@@ -60,6 +63,9 @@ function cloneView(job: InternalJob): JobRecord {
     controller: _controller,
     runner: _runner,
     lease: _lease,
+    parentSignal: _parentSignal,
+    parentAbort: _parentAbort,
+    onProgress: _onProgress,
     resolveCompletion: _resolveCompletion,
     completion: _completion,
     nextInput: _nextInput,
@@ -105,6 +111,8 @@ export class JobManager {
     sessionFile: string;
     writable: boolean;
     background: boolean;
+    signal?: AbortSignal;
+    onProgress?: (message: string) => void;
   }): Promise<{ job: JobRecord; foregroundText?: string }> {
     let resolveCompletion: (result: JobRecord) => void = () => undefined;
     const completion = new Promise<JobRecord>((resolve) => {
@@ -128,6 +136,8 @@ export class JobManager {
       nextInput: input.task,
       cancelled: false,
       background: input.background,
+      parentSignal: input.signal,
+      onProgress: input.onProgress,
     };
     const blocker = !input.background && input.writable ? this.options.lock.inspect(input.cwd) : undefined;
     this.jobs.set(job.id, job);
@@ -140,6 +150,12 @@ export class JobManager {
       return { job: cloneView(job), foregroundText: job.error };
     }
     this.queue.push(job.id);
+    if (input.signal) {
+      job.parentAbort = () => { void this.cancel(job.id); };
+      input.signal.addEventListener("abort", job.parentAbort, { once: true });
+      if (input.signal.aborted) job.parentAbort();
+      void completion.then(() => input.signal?.removeEventListener("abort", job.parentAbort!));
+    }
     const taskDigest = textDigest(job.task);
     appendLog(this.options.logDir, {
       event: "job.queued",
@@ -264,6 +280,7 @@ export class JobManager {
         onProgress: (progress) => {
           job.progress = progress;
           job.updatedAt = Date.now();
+          job.onProgress?.(progress);
         },
       });
       job.usage = {

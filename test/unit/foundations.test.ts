@@ -16,6 +16,7 @@ import { clampEffort, parseModelRef, resolveRef, supportedEfforts } from "../../
 import { loadedEntryPath, projectKey, resolveAgentDir } from "../../src/paths.ts";
 import { formatFooter } from "../../src/status.ts";
 import { parseEffortCommand } from "../../src/commands.ts";
+import { providerHasAuth } from "../../src/provider-auth.ts";
 
 const projectRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const catalogPath = process.env.PI_FUSION_CATALOG ?? join(dirname(projectRoot), "pi-notes", "catalog.json");
@@ -60,6 +61,18 @@ test("loaded entry path and project key are absolute and stable", () => {
   assert.equal(path.basename(entry), "index.ts");
   const key = projectKey(process.cwd());
   assert.match(key, /^[A-Za-z0-9._-]+-[a-f0-9]{16}$/);
+});
+
+test("provider auth treats unresolved registry keys as unavailable", async () => {
+  const registry = {
+    getProviderAuthStatus() {
+      return { configured: true };
+    },
+    async getProviderAuth() {
+      throw new Error("auth value could not be resolved");
+    },
+  };
+  assert.equal(await providerHasAuth(registry, "fake"), false);
 });
 
 test("fusion defaults and merge preserve presets while clamping role policy", () => {

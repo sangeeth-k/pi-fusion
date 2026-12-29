@@ -33,7 +33,7 @@ import { loadedEntryPath, resolveAgentDir, fusionPaths } from "./paths.ts";
 import { LEAD_FUSION_PROMPT, SUBAGENT_LEAD_PROMPT, ROLE_PROMPTS, CUSTOM_ROLE_PROMPT } from "./prompts.ts";
 import { createPiAdapter } from "./pi-adapter.ts";
 import { SidekickManager } from "./sidekick.ts";
-import type { ChildAgentSpec, UsageTotals } from "./runtime-types.ts";
+import type { ChildAgentSpec, FusionToolInvocation, UsageTotals } from "./runtime-types.ts";
 import { formatFooter } from "./status.ts";
 
 const TOOL_NAMES = new Set(["fusion_sidekick", "fusion_subagent", "fusion_jobs"]);
@@ -47,6 +47,7 @@ interface JobSpec {
   trustedProject: boolean;
   agentDir: string;
   cwd: string;
+  context: ExtensionToolContext;
 }
 
 function toPiUsage(usage: UsageTotals): Usage {
@@ -134,8 +135,6 @@ export default function fusionExtension(pi: ExtensionAPI): void {
     async createRunner(job) {
       const spec = jobSpecs.get(job.id);
       if (!spec) throw new Error(`Missing runtime configuration for job ${job.id}.`);
-      const ctx = currentContext;
-      if (!ctx) throw new Error("The Fusion session context is not available.");
       const childSpec: ChildAgentSpec = {
         cwd: spec.cwd,
         agentDir: spec.agentDir,
@@ -146,11 +145,13 @@ export default function fusionExtension(pi: ExtensionAPI): void {
         sessionFile: job.sessionFile,
         trustedProject: spec.trustedProject,
       };
-      return adapter.createChildAgent(childSpec, ctx);
+      return adapter.createChildAgent(childSpec, spec.context);
     },
-    deliver(job) {
+    async deliver(job) {
       const result = job.result ?? "(no text)";
-      pi.sendUserMessage(`Subagent job ${job.id} (${job.role}) completed:\n\n${result}`, { deliverAs: "followUp" });
+      const context = jobSpecs.get(job.id)?.context;
+      const options = context && !context.isIdle() ? { deliverAs: "followUp" as const } : undefined;
+      await pi.sendUserMessage(`Subagent job ${job.id} (${job.role}) completed:\n\n${result}`, options);
     },
     onUsage(job, usage) {
       const spec = jobSpecs.get(job.id);
@@ -815,8 +816,8 @@ export default function fusionExtension(pi: ExtensionAPI): void {
   };
 
   const tools = adapter.createTools({
-    async sidekick(brief, rawContext) {
-      const ctx = rawContext as ExtensionToolContext;
+    async sidekick(brief, invocation: FusionToolInvocation) {
+      const ctx = invocation.ctx;
       currentContext = ctx;
       if (config.active?.mode !== "fusion") return { text: "Fusion mode is not active.", isError: true };
       const resolved = await resolve(config.active.sidekick, ctx);
@@ -835,13 +836,16 @@ export default function fusionExtension(pi: ExtensionAPI): void {
         tools: codingTools,
         trustedProject: ctx.isProjectTrusted(),
         timeoutSec: config.handoffTimeoutSec,
-        signal: ctx.signal,
-        onProgress: (message) => ctx.ui.setStatus("fusion", `Fusion · sidekick ${message}`),
+        signal: invocation.signal,
+        onProgress: (message) => {
+          ctx.ui.setStatus("fusion", `Fusion · sidekick ${message}`);
+          invocation.onUpdate?.({ content: [{ type: "text", text: message }], details: undefined });
+        },
         adapterContext: ctx,
       });
     },
-    async subagent(roleName, task, background, rawContext) {
-      const ctx = rawContext as ExtensionToolContext;
+    async subagent(roleName, task, background, invocation: FusionToolInvocation) {
+      const ctx = invocation.ctx;
       currentContext = ctx;
       const role = config.subagents.roles[roleName];
       if (!role?.enabled) return { text: `Subagent role ${roleName} is not enabled.`, isError: true };
@@ -862,7 +866,13 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       }
       const agentTools = allowedTools(requested, available);
       const id = randomBytes(5).toString("hex");
-      const sessionFile = childSessionFile(paths.sessions, ctx.cwd, ctx.sessionManager.getSessionId(), `${roleName}-${id}`, resolved.model);
+      const sessionFile = childSessionFile(
+        paths.sessions,
+        ctx.cwd,
+        ctx.sessionManager.getSessionId(),
+        `${roleName}-${id}`,
+        resolved.model,
+      );
       jobSpecs.set(id, {
         model: resolved.model,
         modelRef: { ...modelRef, effort: resolved.effort },
@@ -871,6 +881,7 @@ export default function fusionExtension(pi: ExtensionAPI): void {
         trustedProject: ctx.isProjectTrusted(),
         agentDir,
         cwd: ctx.cwd,
+        context: ctx,
       });
       const result = await jobs.start({
         id,
@@ -880,6 +891,10 @@ export default function fusionExtension(pi: ExtensionAPI): void {
         sessionFile,
         writable: role.writable,
         background,
+        signal: invocation.signal,
+        onProgress: background
+          ? undefined
+          : (message) => invocation.onUpdate?.({ content: [{ type: "text", text: message }], details: undefined }),
       });
       refreshUi(ctx);
       if (background) {
@@ -890,11 +905,11 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       }
       return {
         text: result.foregroundText ?? "",
-        details: { jobId: result.job.id, usage: result.job.usage, status: result.job.status },
+        details: { jobId: result.job.id, usage: result.job.usage, status: result.job.status, tools: agentTools },
         isError: result.job.status === "failed" || result.job.status === "cancelled",
       };
     },
-    async jobs(action, jobId, message) {
+    async jobs(action, jobId, message, _invocation) {
       if (action === "list") {
         return {
           text: jobs.list().map((job) => `${job.id} ${job.role} ${job.status} ${job.progress}`).join("\n") || "No jobs.",

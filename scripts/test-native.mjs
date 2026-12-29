@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,9 @@ const arch = process.arch;
 const outputFile = path.join(resultsDir, `native-${platform}-${arch}-${timestamp}.json`);
 const packageEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const piCli = process.env.PI_BIN || path.join(path.dirname(packageEntry), "bundle", "cli.js");
+const testFiles = (directory) => readdirSync(path.join(root, "test", directory))
+  .filter((file) => file.endsWith(".test.ts"))
+  .map((file) => path.join("test", directory, file));
 
 function run(name, args, env = process.env) {
   const result = spawnSync(process.execPath, args, {
@@ -38,18 +41,18 @@ const tempHome = mkdtempSync(path.join(os.tmpdir(), "pi-fusion native home "));
 const agentDir = path.join(tempHome, "profile with spaces and Unicode Prüfung");
 const runs = [
   run("typecheck", [path.join(root, "node_modules", "typescript", "bin", "tsc"), "--noEmit"]),
-  run("unit", ["--test", "--test-reporter=json", "test/unit/*.test.ts"]),
-  run("integration-default-home", ["--test", "--test-reporter=json", "test/integration/*.test.ts"], {
+  run("unit", ["--test", ...testFiles("unit")]),
+  run("integration-default-home", ["--test", ...testFiles("integration")], {
     ...process.env,
     HOME: tempHome,
     PI_FUSION_INTEGRATION_PROFILE: "default-home",
   }),
-  run("integration-agent-flag", ["--test", "--test-reporter=json", "test/integration/*.test.ts"], {
+  run("integration-agent-flag", ["--test", ...testFiles("integration")], {
     ...process.env,
     PI_FUSION_INTEGRATION_PROFILE: "agent-flag",
     PI_FUSION_TEST_AGENT_DIR: agentDir,
   }),
-  run("integration-agent-env", ["--test", "--test-reporter=json", "test/integration/*.test.ts"], {
+  run("integration-agent-env", ["--test", ...testFiles("integration")], {
     ...process.env,
     PI_FUSION_INTEGRATION_PROFILE: "agent-env",
     PI_CODING_AGENT_DIR: agentDir,

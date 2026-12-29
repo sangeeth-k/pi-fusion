@@ -1,5 +1,6 @@
 import type { Effort } from "./config.ts";
 import type { ModelLike } from "./models.ts";
+import type { AgentToolUpdateCallback, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 
 export interface UsageTotals {
   input: number;
@@ -48,10 +49,21 @@ export interface ToolResult {
   isError?: boolean;
 }
 
+export interface FusionToolInvocation {
+  signal: AbortSignal | undefined;
+  onUpdate: AgentToolUpdateCallback | undefined;
+  ctx: ExtensionToolContext;
+}
+
 export interface FusionToolHandlers {
-  sidekick(brief: string, context: unknown): Promise<ToolResult>;
-  subagent(role: string, task: string, background: boolean, context: unknown): Promise<ToolResult>;
-  jobs(action: "list" | "status" | "cancel" | "resume", jobId: string | undefined, message: string | undefined): Promise<ToolResult>;
+  sidekick(brief: string, invocation: FusionToolInvocation): Promise<ToolResult>;
+  subagent(role: string, task: string, background: boolean, invocation: FusionToolInvocation): Promise<ToolResult>;
+  jobs(
+    action: "list" | "status" | "cancel" | "resume",
+    jobId: string | undefined,
+    message: string | undefined,
+    invocation: FusionToolInvocation,
+  ): Promise<ToolResult>;
 }
 
 export interface ModelCatalogAdapter {

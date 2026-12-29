@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 
 const CONTENT_KEYS = /^(?:brief|task|prompt|message|text|content)$/i;
 const CREDENTIAL_KEYS = /^(?:api[_-]?key|key|.*token|.*secret|password|authorization)$/i;
+const DIGEST_KEYS = /^(?:sha256|briefSha256|taskSha256)$/i;
 
 export function textDigest(value: string): { length: number; sha256: string } {
   return {
@@ -32,6 +33,7 @@ function safeLogValue(value: unknown, key: string, env: Record<string, string | 
   if (typeof value === "string") {
     if (CREDENTIAL_KEYS.test(key)) return "[REDACTED]";
     if (CONTENT_KEYS.test(key)) return { ...textDigest(value) };
+    if (DIGEST_KEYS.test(key) && /^[a-f0-9]{64}$/i.test(value)) return value;
     return redact(value, env);
   }
   if (Array.isArray(value)) return value.map((item) => safeLogValue(item, key, env));
