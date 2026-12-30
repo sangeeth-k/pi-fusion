@@ -17,6 +17,7 @@ import { loadedEntryPath, projectKey, resolveAgentDir } from "../../src/paths.ts
 import { formatFooter } from "../../src/status.ts";
 import { parseEffortCommand } from "../../src/commands.ts";
 import { providerHasAuth } from "../../src/provider-auth.ts";
+import { recordMentionsPath } from "../helpers/rpc-record.ts";
 
 const catalogPath = join(dirname(fileURLToPath(import.meta.url)), "..", "fixtures", "catalog.json");
 
@@ -56,6 +57,13 @@ test("agent directory precedence, tilde expansion, and Windows paths", () => {
     resolveAgentDir(["--agent-dir=~\\Prüfung 测试"], {}, String.raw`C:\Home`, path.win32),
     String.raw`C:\Home\Prüfung 测试`,
   );
+});
+
+test("RPC path matching handles escaped Windows paths", () => {
+  const target = String.raw`C:\a b\index.ts`;
+  const record = { data: { text: "C:\\a b\\index.ts" } };
+  assert.equal(JSON.stringify(record).includes(target), false);
+  assert.equal(recordMentionsPath(record, target), true);
 });
 
 test("loaded entry path and project key are absolute and stable", () => {

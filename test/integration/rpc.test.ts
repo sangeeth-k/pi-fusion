@@ -6,6 +6,7 @@ import path from "node:path";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { recordMentionsPath } from "../helpers/rpc-record.ts";
 
 const repoRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const entryPath = join(repoRoot, "index.ts");
@@ -153,22 +154,28 @@ test("Pi 1.12 RPC loads Fusion, prints the entry path, and leaves no command whe
   const environment = { ...process.env };
   if (profile === "default-home") delete environment.PI_CODING_AGENT_DIR;
   const useAgentDirFlag = profile !== "default-home" && profile !== "agent-env";
+  let withFusion: RpcProcess | undefined;
+  let withoutFusion: RpcProcess | undefined;
   try {
     mkdirSync(cwd, { recursive: true });
-    const withFusion = new RpcProcess(agentDir, cwd, [entryPath], environment, useAgentDirFlag);
+    withFusion = new RpcProcess(agentDir, cwd, [entryPath], environment, useAgentDirFlag);
     const commands = await withFusion.command("get_commands");
     assert.equal((commands.data as { commands?: Array<{ name: string }> }).commands?.some((command) => command.name === "fusion"), true);
     const prompt = await withFusion.command("prompt", { message: "/fusion path" });
     assert.equal((prompt.data as { disposition?: string }).disposition, "handled");
-    await withFusion.waitFor((record) => JSON.stringify(record).includes(entryPath));
+    await withFusion.waitFor((record) => recordMentionsPath(record, entryPath));
     await withFusion.close();
+    withFusion = undefined;
 
-    const withoutFusion = new RpcProcess(agentDir, cwd, [], environment, useAgentDirFlag);
+    withoutFusion = new RpcProcess(agentDir, cwd, [], environment, useAgentDirFlag);
     const noCommands = await withoutFusion.command("get_commands");
     assert.equal((noCommands.data as { commands?: Array<{ name: string }> }).commands?.some((command) => command.name === "fusion"), false);
     await withoutFusion.close();
+    withoutFusion = undefined;
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    await withFusion?.close();
+    await withoutFusion?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -235,8 +242,8 @@ test("RPC mode switches /model to Solo, reports missing auth, and maps 429/403",
     await noAuthRpc.waitFor((record) => JSON.stringify(record).includes("no usable credentials"), 5000);
   } finally {
     await noAuthRpc.close();
-    rmSync(unauthenticated, { recursive: true, force: true });
-    rmSync(root, { recursive: true, force: true });
+    rmSync(unauthenticated, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -313,7 +320,7 @@ test("RPC timeout preserves partial text and an interrupted handoff reuses its c
     assert.equal(childSessions.filter((contents) => contents.includes("resumed child report")).length, 1);
   } finally {
     await resumeRpc.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -386,7 +393,7 @@ test("RPC cancels one of two background jobs and delivers the other result", { t
     assert.match(records, /Subagent job [a-f0-9]+ \(tester\) completed/);
   } finally {
     await rpc.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -411,7 +418,7 @@ test("installed extension is discovered from another cwd, reloads, restores mode
     assert.equal((commands.data as { commands?: Array<{ name: string }> }).commands?.some((item) => item.name === "fusion"), true);
     await rpc.command("prompt", { message: "/fusion solo astra" });
     await rpc.command("prompt", { message: "/fusion path" });
-    await rpc.waitFor((record) => JSON.stringify(record).includes(installedEntry));
+    await rpc.waitFor((record) => recordMentionsPath(record, installedEntry));
     await rpc.command("prompt", { message: "/reload" });
     await rpc.command("prompt", { message: "/fusion status" });
     assert.ok(rpc.records.some((record) => JSON.stringify(record).includes("Solo ·")));
@@ -437,7 +444,7 @@ test("installed extension is discovered from another cwd, reloads, restores mode
     assert.equal((commands.data as { commands?: Array<{ name: string }> }).commands?.some((item) => item.name === "fusion"), false);
   } finally {
     await withoutFusion.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -481,7 +488,7 @@ test("read-only explorer cannot edit or run shell tools", { timeout: 30000 }, as
     if (process.platform === "win32") assert.equal(result.details.tools.includes("powershell"), false);
   } finally {
     await rpc.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -567,6 +574,6 @@ test("a scripted fake provider completes one Fusion sidekick handoff", { timeout
     assert.equal(childSessions.some((contents) => contents.includes("PARENT-TRANSCRIPT-SENTINEL")), false);
   } finally {
     await rpc?.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
