@@ -79,6 +79,8 @@ The integration suite uses Pi RPC mode and test-only scripted `streamSimple` pro
 
 | Platform | Node | Pi | Status |
 | --- | --- | --- | --- |
-| Linux | 22.19+ | 1.12.0 | Pending native test results |
-| macOS | 22.19+ | 1.12.0 | Pending native test results |
-| Windows | 22.19+ | 1.12.0 | Pending native test results |
+| Linux x64 (Ubuntu, Intel Xeon) | 22.24 | 1.12.0 | Native tests pass |
+| macOS Apple Silicon (macOS 26.6, M4 Pro) | 24.21 | 1.12.0 | Native tests pass |
+| Windows x64 (Server 2022, Intel Xeon) | 24.22 | 1.12.0 | Native tests pass |
+| macOS Intel | 22.19+ | 1.12.0 | Untested: run `npm run test:native` |
+| Live providers | — | 1.12.0 | Untested: run `FUSION_LIVE=1 npm run test:live` with your logins |
