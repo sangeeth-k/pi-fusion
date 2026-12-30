@@ -1,23 +1,74 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveAgentDir } from "../src/paths.ts";
 
 if (process.env.FUSION_LIVE !== "1") {
-  process.stdout.write("UNTESTED · set FUSION_LIVE=1 to run provider checks\n");
+  process.stdout.write("untested: set FUSION_LIVE=1 to run live checks\n");
   process.exit(0);
 }
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const args = process.argv.slice(2);
+const agentDir = resolveAgentDir(args, process.env, os.homedir());
+const configPath = path.join(agentDir, "fusion", "config.json");
 const packageEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const piCli = process.env.PI_BIN || path.join(path.dirname(packageEntry), "bundle", "cli.js");
-const agentDir = mkdtempSync(path.join(os.tmpdir(), "pi-fusion live profile "));
-const project = mkdtempSync(path.join(os.tmpdir(), "pi-fusion live project "));
-const reports = [];
+const project = path.join(os.tmpdir(), `pi-fusion-live-${process.pid}`);
 
-function run(label, args) {
-  const result = spawnSync(process.execPath, [piCli, "--agent-dir", agentDir, "--no-session", "-e", path.join(root, "index.ts"), ...args], {
+function parseRef(value) {
+  const match = /^([^/]+)\/([^:]+)(?::([A-Za-z]+))?$/.exec(value ?? "");
+  return match ? { provider: match[1], id: match[2], effort: match[3] ?? "medium" } : undefined;
+}
+
+function readOptions() {
+  const leadArg = args.indexOf("--lead");
+  const sidekickArg = args.indexOf("--sidekick");
+  if (leadArg >= 0 || sidekickArg >= 0) {
+    const lead = parseRef(args[leadArg + 1]);
+    const sidekick = parseRef(args[sidekickArg + 1]);
+    return lead && sidekick ? { solos: [lead, sidekick], pairs: [{ lead, sidekick }] } : { solos: [], pairs: [] };
+  }
+  if (!existsSync(configPath)) return { solos: [], pairs: [] };
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  const solos = [];
+  const pairs = [];
+  for (const favorite of config.favorites ?? []) {
+    if (favorite.kind === "solo") solos.push(favorite.model);
+    if (favorite.kind === "fusion") {
+      solos.push(favorite.lead, favorite.sidekick);
+      pairs.push({ lead: favorite.lead, sidekick: favorite.sidekick });
+    }
+  }
+  if (config.lastSolo) solos.push(config.lastSolo);
+  if (config.lastFusion) {
+    solos.push(config.lastFusion.lead, config.lastFusion.sidekick);
+    pairs.push(config.lastFusion);
+  }
+  const uniqueSolos = [...new Map(solos.filter(Boolean).map((ref) => [`${ref.provider}/${ref.id}`, ref])).values()];
+  const uniquePairs = [...new Map(pairs.filter((pair) => pair?.lead && pair?.sidekick).map((pair) => (
+    [`${pair.lead.provider}/${pair.lead.id}+${pair.sidekick.provider}/${pair.sidekick.id}`, pair]
+  ))).values()];
+  return { solos: uniqueSolos, pairs: uniquePairs };
+}
+
+function tokenCounts(text) {
+  const counts = [...text.matchAll(/([A-Za-z0-9_-]+)(?:\s+\([^)]*\))?\s+·\s+input\s+(\d+)\s+·\s+output\s+(\d+)/gi)];
+  return counts.length
+    ? counts.map((match) => `${match[1]} ${match[2]} input / ${match[3]} output`).join(", ")
+    : "token counts unavailable";
+}
+
+function run(label, messages) {
+  const result = spawnSync(process.execPath, [
+    piCli,
+    "--agent-dir", agentDir,
+    "--no-session",
+    "-e", path.join(root, "index.ts"),
+    ...messages.flatMap((message) => ["-p", message]),
+  ], {
     cwd: project,
     env: process.env,
     encoding: "utf8",
@@ -25,42 +76,44 @@ function run(label, args) {
     maxBuffer: 4 * 1024 * 1024,
   });
   const text = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
-  if (result.status === 0) reports.push({ label, status: "PASS" });
-  else if (/no credentials|no usable credentials|run \/login|no auth/i.test(text)) reports.push({ label, status: "UNTESTED" });
-  else reports.push({ label, status: "FAIL" });
+  const untested = /no credentials|no usable credentials|run \/login|no auth|not authenticated/i.test(text);
+  return {
+    label,
+    status: result.status === 0 ? "passed" : untested ? "untested" : "failed",
+    tokens: tokenCounts(text),
+  };
 }
 
+const options = readOptions();
+if (options.solos.length === 0 && options.pairs.length === 0) {
+  process.stdout.write("untested: no models configured\n");
+  process.exit(0);
+}
+
+mkdirSync(project, { recursive: true });
+const reports = [];
 try {
-  const config = {
-    version: 2,
-    soloPresets: [
-      { key: "astra", label: "Astra", model: { provider: "openai", id: "gpt-6.3-astra", effort: "high" } },
-      { key: "sol", label: "Sol", model: { provider: "openai", id: "gpt-6.2-sol", effort: "medium" } },
-      { key: "deepseek-tokenpass", label: "Token Pass", model: { provider: "vercel-ai-gateway", id: "deepseek/deepseek-v4.1-flash", effort: "high" } },
-      { key: "deepseek-baseten", label: "Baseten", model: { provider: "baseten", id: "deepseek-ai/DeepSeek-V4.1-Flash-1214", effort: "high" } },
-    ],
-    pairPresets: [],
-  };
-  const fusionDir = path.join(agentDir, "fusion");
-  mkdirSync(fusionDir, { recursive: true });
-  const { writeFileSync } = await import("node:fs");
-  writeFileSync(path.join(fusionDir, "config.json"), `${JSON.stringify(config, null, 2)}\n`, "utf8");
-  for (const preset of config.soloPresets) {
-    run(`solo ${preset.key}`, ["--model", `${preset.model.provider}/${preset.model.id}`, "--thinking", preset.model.effort, "-p", "Reply with the single word OK."]);
+  for (const model of options.solos) {
+    const ref = `${model.provider}/${model.id}:${model.effort ?? "medium"}`;
+    reports.push(run(`Solo ${ref}`, [
+      `/fusion solo ${ref}`,
+      "Reply with the single word OK.",
+      "/fusion stats",
+    ]));
   }
-  for (const [lead, sidekick] of [
-    ["openai/gpt-6.3-astra", "openai/gpt-6.2-sol"],
-    ["openai/gpt-6.3-astra", "vercel-ai-gateway/deepseek/deepseek-v4.1-flash"],
-    ["openai/gpt-6.3-astra", "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214"],
-    ["openai/gpt-6.2-sol", "vercel-ai-gateway/deepseek/deepseek-v4.1-flash"],
-    ["openai/gpt-6.2-sol", "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214"],
-  ]) {
-    run(`pair ${lead} + ${sidekick}`, ["-p", `/fusion pair ${lead}:high ${sidekick}:high`, "-p", "Use fusion_sidekick to create and delete a temporary file named fusion-live-check.txt, then report what happened."]);
+  for (const pair of options.pairs) {
+    const lead = `${pair.lead.provider}/${pair.lead.id}:${pair.lead.effort ?? "medium"}`;
+    const sidekick = `${pair.sidekick.provider}/${pair.sidekick.id}:${pair.sidekick.effort ?? "medium"}`;
+    reports.push(run(`Fusion ${lead} + ${sidekick}`, [
+      `/fusion pair ${lead} ${sidekick}`,
+      "Use fusion_sidekick to create and delete a temporary file named fusion-live-check.txt, then report what happened.",
+      "/fusion stats",
+    ]));
   }
-  process.stdout.write("Agent · Model · Status\n");
-  for (const report of reports) process.stdout.write(`${report.label} · ${report.status}\n`);
-  if (reports.some((report) => report.status === "FAIL")) process.exitCode = 1;
 } finally {
-  rmSync(agentDir, { recursive: true, force: true });
+  for (const report of reports) {
+    process.stdout.write(`${report.label} · ${report.status} · ${report.tokens}\n`);
+  }
   rmSync(project, { recursive: true, force: true });
 }
+if (reports.some((report) => report.status === "failed")) process.exitCode = 1;
