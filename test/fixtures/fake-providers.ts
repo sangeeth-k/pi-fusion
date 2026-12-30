@@ -139,10 +139,12 @@ function providerConfig(name: string, models: Array<{ id: string; name: string; 
 }
 
 export default function fakeProviders(pi: ExtensionAPI): void {
-  pi.registerProvider("openai-codex", providerConfig("Fake Astra", [
+  const gptModels = [
     { id: "gpt-6.3-astra", name: "Fake Astra", thinkingLevelMap: { xhigh: "xhigh", max: "max" } },
     { id: "gpt-6.2-sol", name: "Fake Sol" },
-  ]));
+  ];
+  pi.registerProvider("openai", providerConfig("Fake ChatGPT", gptModels));
+  pi.registerProvider("openai-codex", providerConfig("Fake Codex", gptModels));
   pi.registerProvider("vercel-ai-gateway", providerConfig("Fake Token Pass", [
     { id: "deepseek/deepseek-v4.1-flash", name: "Fake Token Pass" },
   ]));

@@ -44,7 +44,7 @@ export type ActiveConfig =
   | null;
 
 export interface FusionConfig {
-  version: 1;
+  version: 2;
   active: ActiveConfig;
   soloPresets: SoloPreset[];
   pairPresets: PairPreset[];
@@ -72,8 +72,8 @@ function model(provider: string, id: string, effort: Effort): ModelRef {
 }
 
 export function defaultConfig(): FusionConfig {
-  const astra = model("openai-codex", "gpt-6.3-astra", "high");
-  const sol = model("openai-codex", "gpt-6.2-sol", "medium");
+  const astra = model("openai", "gpt-6.3-astra", "high");
+  const sol = model("openai", "gpt-6.2-sol", "medium");
   const tokenPass = model("vercel-ai-gateway", "deepseek/deepseek-v4.1-flash", "high");
   const baseten = model("baseten", "deepseek-ai/DeepSeek-V4.1-Flash-1214", "high");
   const pairs: PairPreset[] = [
@@ -85,7 +85,7 @@ export function defaultConfig(): FusionConfig {
   ];
 
   return {
-    version: 1,
+    version: 2,
     active: null,
     soloPresets: [
       { key: "astra", label: "GPT-6.3 Astra", model: astra },
@@ -104,6 +104,48 @@ export function defaultConfig(): FusionConfig {
         tester: { enabled: true, model: null, tools: ["read", "grep", "find", "ls", "bash"], writable: false },
         reviewer: { enabled: true, model: null, tools: ["read", "grep", "find", "ls"], writable: false },
       },
+    },
+  };
+}
+
+function setChatGptRefProvider(ref: ModelRef, provider: "openai" | "openai-codex"): ModelRef {
+  return {
+    ...ref,
+    provider: ref.provider === "openai" || ref.provider === "openai-codex" ? provider : ref.provider,
+  };
+}
+
+export function setChatGptProvider(
+  config: FusionConfig,
+  provider: "openai" | "openai-codex",
+): FusionConfig {
+  return {
+    ...config,
+    active: config.active?.mode === "solo"
+      ? { mode: "solo", model: { ...config.active.model } }
+      : config.active?.mode === "fusion"
+        ? { mode: "fusion", lead: { ...config.active.lead }, sidekick: { ...config.active.sidekick } }
+        : null,
+    soloPresets: config.soloPresets.map((preset) => ({
+      ...preset,
+      model: setChatGptRefProvider(preset.model, provider),
+    })),
+    pairPresets: config.pairPresets.map((preset) => ({
+      ...preset,
+      lead: setChatGptRefProvider(preset.lead, provider),
+      sidekick: setChatGptRefProvider(preset.sidekick, provider),
+    })),
+    favorites: [...config.favorites],
+    subagents: {
+      ...config.subagents,
+      roles: Object.fromEntries(Object.entries(config.subagents.roles).map(([name, role]) => [
+        name,
+        {
+          ...role,
+          model: role.model ? setChatGptRefProvider(role.model, provider) : null,
+          tools: [...role.tools],
+        },
+      ])),
     },
   };
 }
@@ -188,8 +230,8 @@ function parseSoloPreset(value: unknown, fallback: SoloPreset): SoloPreset | und
 
 function parsePairPreset(value: unknown, fallback: PairPreset): PairPreset | undefined {
   if (!isRecord(value)) return undefined;
-  const leadFallback = fallback.lead ?? model("openai-codex", "gpt-6.3-astra", "high");
-  const sidekickFallback = fallback.sidekick ?? model("openai-codex", "gpt-6.2-sol", "medium");
+  const leadFallback = fallback.lead ?? model("openai", "gpt-6.3-astra", "high");
+  const sidekickFallback = fallback.sidekick ?? model("openai", "gpt-6.2-sol", "medium");
   return {
     key: text(value.key, fallback.key),
     label: text(value.label, fallback.label),
@@ -213,7 +255,7 @@ function parseRole(name: string, value: unknown, fallback: RoleConfig): RoleConf
   }
   return {
     enabled: typeof value.enabled === "boolean" ? value.enabled : fallback.enabled,
-    model: value.model === null ? null : value.model === undefined ? fallback.model : parseModelRef(value.model, fallback.model ?? model("openai-codex", "gpt-6.3-astra", "high")),
+    model: value.model === null ? null : value.model === undefined ? fallback.model : parseModelRef(value.model, fallback.model ?? model("openai", "gpt-6.3-astra", "high")),
     tools,
     writable,
   };
@@ -223,12 +265,12 @@ function parseActive(value: unknown, fallback: ActiveConfig): ActiveConfig {
   if (value === null) return null;
   if (!isRecord(value)) return fallback;
   if (value.mode === "solo") {
-    const defaultModel = fallback?.mode === "solo" ? fallback.model : model("openai-codex", "gpt-6.3-astra", "high");
+    const defaultModel = fallback?.mode === "solo" ? fallback.model : model("openai", "gpt-6.3-astra", "high");
     return { mode: "solo", model: parseModelRef(value.model, defaultModel) };
   }
   if (value.mode === "fusion") {
-    const defaultLead = fallback?.mode === "fusion" ? fallback.lead : model("openai-codex", "gpt-6.3-astra", "high");
-    const defaultSidekick = fallback?.mode === "fusion" ? fallback.sidekick : model("openai-codex", "gpt-6.2-sol", "medium");
+    const defaultLead = fallback?.mode === "fusion" ? fallback.lead : model("openai", "gpt-6.3-astra", "high");
+    const defaultSidekick = fallback?.mode === "fusion" ? fallback.sidekick : model("openai", "gpt-6.2-sol", "medium");
     return {
       mode: "fusion",
       lead: parseModelRef(value.lead, defaultLead),
@@ -238,12 +280,44 @@ function parseActive(value: unknown, fallback: ActiveConfig): ActiveConfig {
   return fallback;
 }
 
+function migrateLegacyPresetRef(value: unknown): unknown {
+  if (
+    !isRecord(value)
+    || value.provider !== "openai-codex"
+    || !["gpt-6.3-astra", "gpt-6.2-sol"].includes(typeof value.id === "string" ? value.id : "")
+  ) return value;
+  return { ...value, provider: "openai" };
+}
+
+function migrateLegacyPresetProviders(raw: Record<string, unknown>): {
+  soloPresets: unknown;
+  pairPresets: unknown;
+} {
+  return {
+    soloPresets: Array.isArray(raw.soloPresets)
+      ? raw.soloPresets.map((preset) => isRecord(preset)
+        ? { ...preset, model: migrateLegacyPresetRef(preset.model) }
+        : preset)
+      : raw.soloPresets,
+    pairPresets: Array.isArray(raw.pairPresets)
+      ? raw.pairPresets.map((preset) => isRecord(preset)
+        ? {
+          ...preset,
+          lead: migrateLegacyPresetRef(preset.lead),
+          sidekick: migrateLegacyPresetRef(preset.sidekick),
+        }
+        : preset)
+      : raw.pairPresets,
+  };
+}
+
 export function validateConfig(input: unknown): FusionConfig {
   const clean = stripCredentialProperties(input).value;
   const raw = isRecord(clean) ? clean : {};
   const defaults = defaultConfig();
-  const soloPresets = mergePresetList(defaults.soloPresets, raw.soloPresets, parseSoloPreset);
-  const pairPresets = mergePresetList(defaults.pairPresets, raw.pairPresets, parsePairPreset);
+  const presetInput = raw.version === 2 ? raw : migrateLegacyPresetProviders(raw);
+  const soloPresets = mergePresetList(defaults.soloPresets, presetInput.soloPresets, parseSoloPreset);
+  const pairPresets = mergePresetList(defaults.pairPresets, presetInput.pairPresets, parsePairPreset);
   const roles: Record<string, RoleConfig> = { ...defaults.subagents.roles };
 
   if (isRecord(raw.subagents) && isRecord(raw.subagents.roles)) {
@@ -265,7 +339,7 @@ export function validateConfig(input: unknown): FusionConfig {
   const timeout = Number(raw.handoffTimeoutSec);
 
   return {
-    version: 1,
+    version: 2,
     active: parseActive(raw.active, defaults.active),
     soloPresets,
     pairPresets,

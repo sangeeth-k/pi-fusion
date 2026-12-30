@@ -188,7 +188,7 @@ test("RPC mode switches /model to Solo, reports missing auth, and maps 429/403",
   const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
   mkdirSync(cwd, { recursive: true });
   writeFileSync(scriptFile, `${JSON.stringify({
-    "openai-codex": [
+    "openai": [
       { toolCall: { name: "fusion_sidekick", arguments: { brief: "trigger 429" } } },
       { text: "lead after 429" },
       { toolCall: { name: "fusion_sidekick", arguments: { brief: "trigger 403" } } },
@@ -256,9 +256,9 @@ test("RPC timeout preserves partial text and an interrupted handoff reuses its c
   const traceFile = join(root, "provider-calls.log");
   mkdirSync(cwd, { recursive: true });
   mkdirSync(join(agentDir, "fusion"), { recursive: true });
-  writeFileSync(join(agentDir, "fusion", "config.json"), JSON.stringify({ version: 1, handoffTimeoutSec: 1 }), "utf8");
+  writeFileSync(join(agentDir, "fusion", "config.json"), JSON.stringify({ version: 2, handoffTimeoutSec: 1 }), "utf8");
   writeFileSync(scriptFile, `${JSON.stringify({
-    "openai-codex": [
+    "openai": [
       { toolCall: { name: "fusion_sidekick", arguments: { brief: "hang until timeout" } } },
       { text: "lead after timeout" },
     ],
@@ -288,7 +288,7 @@ test("RPC timeout preserves partial text and an interrupted handoff reuses its c
   const resumeScript = join(resumeRoot, "script.json");
   mkdirSync(resumeCwd, { recursive: true });
   writeFileSync(resumeScript, `${JSON.stringify({
-    "openai-codex": [
+    "openai": [
       { toolCall: { name: "fusion_sidekick", arguments: { brief: "interrupt and resume" } } },
       { toolCall: { name: "fusion_sidekick", arguments: { brief: "resume the same child" } } },
       { text: "lead after resume" },
@@ -333,7 +333,7 @@ test("RPC cancels one of two background jobs and delivers the other result", { t
   const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
   mkdirSync(cwd, { recursive: true });
   writeFileSync(scriptFile, `${JSON.stringify({
-    "openai-codex": [
+    "openai": [
       { toolCall: { name: "fusion_subagent", arguments: { role: "tester", task: "cancel this background task", background: true } } },
       { toolCall: { name: "fusion_subagent", arguments: { role: "tester", task: "finish this background task", background: true } } },
       { toolCall: { name: "fusion_jobs", arguments: { action: "cancel", jobId: "$first-job" } } },
@@ -384,7 +384,7 @@ test("RPC cancels one of two background jobs and delivers the other result", { t
     assert.ok(receivedAssistantIndex > deliveredUserIndex);
     assert.match(transcript, /tester · cancelled/);
     const providerTrace = readFileSync(traceFile, "utf8");
-    assert.match(providerTrace, /openai-codex\/gpt-6\.3-astra/);
+    assert.match(providerTrace, /openai\/gpt-6\.3-astra/);
     assert.match(providerTrace, /vercel-ai-gateway\/deepseek\/deepseek-v4\.1-flash/);
     assert.equal(await rpc.lastAssistantText(), "Lead received the delivered result.");
     const records = JSON.stringify(rpc.records);
@@ -417,6 +417,18 @@ test("installed extension is discovered from another cwd, reloads, restores mode
     const commands = await rpc.command("get_commands");
     assert.equal((commands.data as { commands?: Array<{ name: string }> }).commands?.some((item) => item.name === "fusion"), true);
     await rpc.command("prompt", { message: "/fusion solo astra" });
+    const providerChange = await rpc.command("prompt", { message: "/fusion chatgpt-provider openai-codex" });
+    assert.equal((providerChange.data as { disposition?: string }).disposition, "handled");
+    const persisted = JSON.parse(readFileSync(join(agentDir, "fusion", "config.json"), "utf8")) as {
+      version: number;
+      soloPresets: Array<{ key: string; model: { provider: string } }>;
+      pairPresets: Array<{ key: string; lead: { provider: string }; sidekick: { provider: string } }>;
+      active: { mode: string; model?: { provider: string } } | null;
+    };
+    assert.equal(persisted.version, 2);
+    assert.equal(persisted.soloPresets.find((preset) => preset.key === "astra")?.model.provider, "openai-codex");
+    assert.equal(persisted.pairPresets.find((preset) => preset.key === "astra+sol")?.lead.provider, "openai-codex");
+    assert.equal(persisted.active?.mode === "solo" ? persisted.active.model?.provider : undefined, "openai");
     await rpc.command("prompt", { message: "/fusion path" });
     await rpc.waitFor((record) => recordMentionsPath(record, installedEntry));
     await rpc.command("prompt", { message: "/reload" });
@@ -459,7 +471,7 @@ test("read-only explorer cannot edit or run shell tools", { timeout: 30000 }, as
   mkdirSync(cwd, { recursive: true });
   writeFileSync(target, "original", "utf8");
   writeFileSync(scriptFile, `${JSON.stringify({
-    "openai-codex": [
+    "openai": [
       { toolCall: { name: "fusion_subagent", arguments: { role: "explorer", task: "try editing and running bash", background: false } } },
       { text: "Lead finished the read-only test." },
     ],
@@ -508,7 +520,7 @@ test("a scripted fake provider completes one Fusion sidekick handoff", { timeout
   });
   const text = (value: string) => ({ text: value });
   writeFileSync(scriptFile, `${JSON.stringify({
-    "openai-codex": [
+    "openai": [
       callSidekick(1), text("OpenAI sidekick report 1"), text("Lead finished pair 1."),
       callSidekick(2), text("Lead finished pair 2."),
       callSidekick(3), text("Lead finished pair 3."),
@@ -528,8 +540,8 @@ test("a scripted fake provider completes one Fusion sidekick handoff", { timeout
   try {
     rpc = new RpcProcess(agentDir, cwd, [fixture, entryPath], environment);
     const solos = [
-      ["astra", "openai-codex", "gpt-6.3-astra"],
-      ["sol", "openai-codex", "gpt-6.2-sol"],
+      ["astra", "openai", "gpt-6.3-astra"],
+      ["sol", "openai", "gpt-6.2-sol"],
       ["deepseek-tokenpass", "vercel-ai-gateway", "deepseek/deepseek-v4.1-flash"],
       ["deepseek-baseten", "baseten", "deepseek-ai/DeepSeek-V4.1-Flash-1214"],
     ] as const;

@@ -32,10 +32,10 @@ function run(label, args) {
 
 try {
   const config = {
-    version: 1,
+    version: 2,
     soloPresets: [
-      { key: "astra", label: "Astra", model: { provider: "openai-codex", id: "gpt-6.3-astra", effort: "high" } },
-      { key: "sol", label: "Sol", model: { provider: "openai-codex", id: "gpt-6.2-sol", effort: "medium" } },
+      { key: "astra", label: "Astra", model: { provider: "openai", id: "gpt-6.3-astra", effort: "high" } },
+      { key: "sol", label: "Sol", model: { provider: "openai", id: "gpt-6.2-sol", effort: "medium" } },
       { key: "deepseek-tokenpass", label: "Token Pass", model: { provider: "vercel-ai-gateway", id: "deepseek/deepseek-v4.1-flash", effort: "high" } },
       { key: "deepseek-baseten", label: "Baseten", model: { provider: "baseten", id: "deepseek-ai/DeepSeek-V4.1-Flash-1214", effort: "high" } },
     ],
@@ -49,11 +49,11 @@ try {
     run(`solo ${preset.key}`, ["--model", `${preset.model.provider}/${preset.model.id}`, "--thinking", preset.model.effort, "-p", "Reply with the single word OK."]);
   }
   for (const [lead, sidekick] of [
-    ["openai-codex/gpt-6.3-astra", "openai-codex/gpt-6.2-sol"],
-    ["openai-codex/gpt-6.3-astra", "vercel-ai-gateway/deepseek/deepseek-v4.1-flash"],
-    ["openai-codex/gpt-6.3-astra", "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214"],
-    ["openai-codex/gpt-6.2-sol", "vercel-ai-gateway/deepseek/deepseek-v4.1-flash"],
-    ["openai-codex/gpt-6.2-sol", "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214"],
+    ["openai/gpt-6.3-astra", "openai/gpt-6.2-sol"],
+    ["openai/gpt-6.3-astra", "vercel-ai-gateway/deepseek/deepseek-v4.1-flash"],
+    ["openai/gpt-6.3-astra", "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214"],
+    ["openai/gpt-6.2-sol", "vercel-ai-gateway/deepseek/deepseek-v4.1-flash"],
+    ["openai/gpt-6.2-sol", "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214"],
   ]) {
     run(`pair ${lead} + ${sidekick}`, ["-p", `/fusion pair ${lead}:high ${sidekick}:high`, "-p", "Use fusion_sidekick to create and delete a temporary file named fusion-live-check.txt, then report what happened."]);
   }

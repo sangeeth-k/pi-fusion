@@ -14,6 +14,7 @@ import {
   defaultConfig,
   loadConfig,
   saveConfig,
+  setChatGptProvider,
   validateConfig,
   type ActiveConfig,
   type Effort,
@@ -185,23 +186,70 @@ export default function fusionExtension(pi: ExtensionAPI): void {
   ): Promise<{ ref: ModelRef; model?: ModelLike; hint?: string }> => {
     const first = await resolve(ref, ctx);
     if (first.ok) return { ref: { ...ref, effort: first.effort }, model: first.model };
-    if (first.reason !== "no-auth" || ref.provider !== "openai-codex" || !ctx.hasUI) {
+    if (
+      first.reason !== "no-auth"
+      || (ref.provider !== "openai" && ref.provider !== "openai-codex")
+      || !ctx.hasUI
+    ) {
       return { ref, hint: first.hint };
     }
-    if (!(await adapter.hasAuth(ctx, "openai"))) return { ref, hint: first.hint };
-    const openAiModels = adapter.listAvailableModels(ctx).filter((model) => model.provider === "openai");
-    if (openAiModels.length === 0) return { ref, hint: first.hint };
+    const otherProvider = ref.provider === "openai" ? "openai-codex" : "openai";
+    if (!(await adapter.hasAuth(ctx, otherProvider))) return { ref, hint: first.hint };
+    const otherModels = adapter.listAvailableModels(ctx).filter((model) => model.provider === otherProvider);
+    if (otherModels.length === 0) return { ref, hint: first.hint };
     const confirmed = await ctx.ui.confirm(
-      "openai-codex has no credentials. Choose an openai provider model explicitly instead?",
+      `${ref.provider} has no credentials. Choose a ${otherProvider} provider model explicitly instead?`,
       "The provider choice will be saved to the selected preset when applicable.",
     );
     if (!confirmed) return { ref, hint: first.hint };
-    const selected = await selectModel(ctx, "Choose an openai model", openAiModels);
+    const selected = await selectModel(ctx, `Choose an ${otherProvider} model`, otherModels);
     if (!selected) return { ref, hint: first.hint };
     return {
       ref: { provider: selected.provider, id: selected.id, effort: ref.effort },
       model: selected,
     };
+  };
+
+  const applyChatGptProvider = (provider: "openai" | "openai-codex", ctx: ExtensionContext) => {
+    config = setChatGptProvider(config, provider);
+    save(ctx);
+    const activeRefs = config.active?.mode === "solo"
+      ? [config.active.model]
+      : config.active?.mode === "fusion"
+        ? [config.active.lead, config.active.sidekick]
+        : [];
+    const activeOtherProvider = activeRefs.find((ref) =>
+      (ref.provider === "openai" || ref.provider === "openai-codex") && ref.provider !== provider
+    );
+    if (activeOtherProvider) {
+      notify(
+        ctx,
+        `ChatGPT provider set to ${provider}. Active model ${activeOtherProvider.provider}/${activeOtherProvider.id} was not changed; reselect it from /fusion to switch.`,
+      );
+    } else {
+      notify(ctx, `ChatGPT provider set to ${provider}.`);
+    }
+  };
+
+  const chooseChatGptProvider = async (ctx: ExtensionContext) => {
+    if (!ctx.hasUI) {
+      notify(ctx, "Usage: /fusion chatgpt-provider <openai|openai-codex>", "warning");
+      return;
+    }
+    const currentProvider = config.soloPresets.find((preset) => preset.key === "astra")?.model.provider;
+    const choices = [
+      {
+        provider: "openai" as const,
+        label: `openai (Sign in with ChatGPT)${currentProvider === "openai" ? " · current" : ""}`,
+      },
+      {
+        provider: "openai-codex" as const,
+        label: `openai-codex (Codex, ChatGPT Plus/Pro)${currentProvider === "openai-codex" ? " · current" : ""}`,
+      },
+    ];
+    const selected = await ctx.ui.select("ChatGPT provider", choices.map((choice) => choice.label));
+    const choice = choices.find((candidate) => candidate.label === selected);
+    if (choice) applyChatGptProvider(choice.provider, ctx);
   };
 
   const selectModel = async (
@@ -670,7 +718,7 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       else if (choice === "Subagents") await subagentSettings([], ctx);
       else if (choice === "Status") notify(ctx, statusText(ctx));
       else if (choice === "Settings") {
-        const setting = await ctx.ui.select("Fusion settings", ["Lead tools", "Handoff timeout", "Back"]);
+        const setting = await ctx.ui.select("Fusion settings", ["Lead tools", "Handoff timeout", "ChatGPT provider", "Back"]);
         if (setting === "Lead tools") {
           const selectedTools = await ctx.ui.select("Lead tools", ["full", "read-only"]);
           if (selectedTools === "full" || selectedTools === "read-only") config.leadTools = selectedTools;
@@ -683,6 +731,8 @@ export default function fusionExtension(pi: ExtensionAPI): void {
             config.handoffTimeoutSec = Math.trunc(timeout);
             save(ctx);
           }
+        } else if (setting === "ChatGPT provider") {
+          await chooseChatGptProvider(ctx);
         }
       }
       return;
@@ -724,6 +774,19 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       save(ctx);
       updateTools(ctx);
       notify(ctx, `Lead tools set to ${value}.`);
+      return;
+    }
+    if (command === "chatgpt-provider") {
+      const provider = args[1];
+      if (args.length > 2 || (provider !== undefined && provider !== "openai" && provider !== "openai-codex")) {
+        notify(ctx, "Usage: /fusion chatgpt-provider <openai|openai-codex>", "warning");
+        return;
+      }
+      if (!provider) {
+        await chooseChatGptProvider(ctx);
+        return;
+      }
+      applyChatGptProvider(provider, ctx);
       return;
     }
     if (command === "effort") {
@@ -930,7 +993,7 @@ export default function fusionExtension(pi: ExtensionAPI): void {
   for (const tool of tools) pi.registerTool(tool);
 
   pi.registerCommand("fusion", {
-    description: "Configure Solo, Fusion, subagents, and background jobs",
+    description: "Configure Solo, Fusion, ChatGPT provider, subagents, and background jobs",
     handler: runCommand,
   });
 

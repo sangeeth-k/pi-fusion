@@ -9,6 +9,7 @@ import {
   defaultConfig,
   loadConfig,
   saveConfig,
+  setChatGptProvider,
   stripCredentialProperties,
   validateConfig,
 } from "../../src/config.ts";
@@ -91,6 +92,9 @@ test("fusion defaults and merge preserve presets while clamping role policy", ()
   assert.equal(defaults.leadTools, "full");
   assert.equal(defaults.handoffTimeoutSec, 1800);
   assert.equal(defaults.subagents.maxConcurrent, 5);
+  assert.equal(defaults.version, 2);
+  assert.equal(defaults.soloPresets[0].model.provider, "openai");
+  assert.equal(defaults.soloPresets[1].model.provider, "openai");
   assert.deepEqual(defaults.soloPresets.map((preset) => preset.key), [
     "astra",
     "sol",
@@ -114,7 +118,7 @@ test("fusion defaults and merge preserve presets while clamping role policy", ()
         custom: { enabled: true, writable: true, tools: ["read", "edit", "bash"] },
       },
     },
-    soloPresets: [{ key: "astra", label: "Astra changed", model: { provider: "openai-codex", id: "gpt-6.3-astra", effort: "unrecognized" } }],
+    soloPresets: [{ key: "astra", label: "Astra changed", model: { provider: "openai", id: "gpt-6.3-astra", effort: "unrecognized" } }],
   });
   assert.equal(config.subagents.maxConcurrent, 16);
   assert.deepEqual(config.subagents.roles.explorer.tools, ["read"]);
@@ -129,6 +133,106 @@ test("fusion defaults and merge preserve presets while clamping role policy", ()
     }).subagents.roles.reviewer.tools,
     ["read"],
   );
+});
+
+test("legacy preset GPT providers migrate without changing active or role models", () => {
+  const legacy = {
+    version: 1,
+    soloPresets: [
+      { key: "astra", label: "Astra", model: { provider: "openai-codex", id: "gpt-6.3-astra", effort: "xhigh" } },
+      { key: "sol", label: "Sol", model: { provider: "openai-codex", id: "gpt-6.2-sol", effort: "low" } },
+    ],
+    pairPresets: [{
+      key: "astra+sol",
+      label: "Astra + Sol",
+      lead: { provider: "openai-codex", id: "gpt-6.3-astra", effort: "high" },
+      sidekick: { provider: "openai-codex", id: "gpt-6.2-sol", effort: "medium" },
+    }],
+    active: { mode: "solo", model: { provider: "openai-codex", id: "gpt-6.3-astra", effort: "high" } },
+    subagents: {
+      roles: {
+        custom: {
+          enabled: true,
+          writable: true,
+          tools: ["read"],
+          model: { provider: "openai-codex", id: "gpt-6.2-sol", effort: "low" },
+        },
+      },
+    },
+  };
+  const migrated = validateConfig(legacy);
+  assert.equal(migrated.version, 2);
+  assert.equal(migrated.soloPresets.find((preset) => preset.key === "astra")?.model.provider, "openai");
+  assert.equal(migrated.soloPresets.find((preset) => preset.key === "astra")?.model.effort, "xhigh");
+  assert.equal(migrated.soloPresets.find((preset) => preset.key === "sol")?.model.provider, "openai");
+  assert.equal(migrated.pairPresets.find((preset) => preset.key === "astra+sol")?.lead.provider, "openai");
+  assert.equal(migrated.pairPresets.find((preset) => preset.key === "astra+sol")?.sidekick.provider, "openai");
+  assert.equal(migrated.active?.mode === "solo" ? migrated.active.model.provider : undefined, "openai-codex");
+  assert.equal(migrated.subagents.roles.custom.model?.provider, "openai-codex");
+
+  const { version: _version, ...unversioned } = legacy;
+  const migratedUnversioned = validateConfig(unversioned);
+  assert.equal(migratedUnversioned.soloPresets.find((preset) => preset.key === "astra")?.model.provider, "openai");
+  assert.equal(migratedUnversioned.pairPresets.find((preset) => preset.key === "astra+sol")?.sidekick.provider, "openai");
+});
+
+test("version 2 preserves explicit openai-codex preset references", () => {
+  const config = validateConfig({
+    version: 2,
+    soloPresets: [{
+      key: "astra",
+      label: "Astra",
+      model: { provider: "openai-codex", id: "gpt-6.3-astra", effort: "high" },
+    }],
+    pairPresets: [{
+      key: "astra+sol",
+      label: "Astra + Sol",
+      lead: { provider: "openai-codex", id: "gpt-6.3-astra", effort: "high" },
+      sidekick: { provider: "openai-codex", id: "gpt-6.2-sol", effort: "medium" },
+    }],
+  });
+  assert.equal(config.soloPresets.find((preset) => preset.key === "astra")?.model.provider, "openai-codex");
+  const pair = config.pairPresets.find((preset) => preset.key === "astra+sol");
+  assert.equal(pair?.lead.provider, "openai-codex");
+  assert.equal(pair?.sidekick.provider, "openai-codex");
+});
+
+test("setChatGptProvider converts preset and role refs in both directions only", () => {
+  const config = defaultConfig();
+  config.soloPresets[0].model = { provider: "openai-codex", id: "gpt-6.3-astra", effort: "xhigh" };
+  config.soloPresets[1].model = { provider: "openai", id: "gpt-6.2-sol", effort: "low" };
+  config.pairPresets[0].lead = { provider: "openai-codex", id: "gpt-6.3-astra", effort: "high" };
+  config.pairPresets[0].sidekick = { provider: "openai", id: "gpt-6.2-sol", effort: "medium" };
+  config.subagents.roles.explorer.model = { provider: "openai-codex", id: "gpt-6.3-astra", effort: "high" };
+  config.subagents.roles.tester.model = { provider: "openai", id: "gpt-6.2-sol", effort: "low" };
+  config.subagents.roles.reviewer.model = {
+    provider: "baseten",
+    id: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    effort: "medium",
+  };
+  config.active = { mode: "solo", model: { provider: "openai", id: "gpt-6.3-astra", effort: "high" } };
+
+  const openai = setChatGptProvider(config, "openai");
+  assert.equal(openai.soloPresets[0].model.provider, "openai");
+  assert.equal(openai.soloPresets[0].model.effort, "xhigh");
+  assert.equal(openai.soloPresets[1].model.provider, "openai");
+  assert.equal(openai.pairPresets[0].lead.provider, "openai");
+  assert.equal(openai.pairPresets[0].sidekick.provider, "openai");
+  assert.equal(openai.subagents.roles.explorer.model?.provider, "openai");
+  assert.equal(openai.subagents.roles.tester.model?.provider, "openai");
+  assert.equal(openai.subagents.roles.reviewer.model?.provider, "baseten");
+  assert.equal(openai.active?.mode === "solo" ? openai.active.model.provider : undefined, "openai");
+  assert.equal(config.soloPresets[0].model.provider, "openai-codex");
+
+  const codex = setChatGptProvider(openai, "openai-codex");
+  assert.equal(codex.soloPresets[0].model.provider, "openai-codex");
+  assert.equal(codex.soloPresets[1].model.provider, "openai-codex");
+  assert.equal(codex.pairPresets[0].lead.provider, "openai-codex");
+  assert.equal(codex.pairPresets[0].sidekick.provider, "openai-codex");
+  assert.equal(codex.subagents.roles.explorer.model?.provider, "openai-codex");
+  assert.equal(codex.subagents.roles.tester.model?.provider, "openai-codex");
+  assert.equal(codex.subagents.roles.reviewer.model?.provider, "baseten");
+  assert.equal(codex.active?.mode === "solo" ? codex.active.model.provider : undefined, "openai");
 });
 
 test("config strips credential properties while preserving required preset keys", () => {
@@ -174,7 +278,7 @@ test("catalog model capabilities clamp effort without substituting providers", a
     assert.ok(model, `missing catalog entry ${provider}/${id}`);
     return model;
   };
-  const astra = get("openai-codex", "gpt-6.3-astra");
+  const astra = get("openai", "gpt-6.3-astra");
   const baseten = get("baseten", "deepseek-ai/DeepSeek-V4.1-Flash-1214");
   const gateway = get("vercel-ai-gateway", "deepseek/deepseek-v4.1-flash");
   assert.ok(supportedEfforts(astra as never).includes("max"));
@@ -217,12 +321,12 @@ test("footer formatting includes models, efforts, and job count", () => {
   assert.equal(
     formatFooter({
       mode: "fusion",
-      lead: { model: { provider: "openai-codex", id: "gpt-6.3-astra", name: "GPT-6.3 Astra" }, effort: "high" },
+      lead: { model: { provider: "openai", id: "gpt-6.3-astra", name: "GPT-6.3 Astra" }, effort: "high" },
       sidekick: { model: { provider: "deepseek", id: "flash", name: "DeepSeek Flash" }, effort: "low" },
       jobsRunning: 1,
       maxConcurrent: 5,
     }),
-    "Fusion · GPT-6.3 Astra (high) @openai-codex + DeepSeek Flash (low) @deepseek · jobs 1/5",
+    "Fusion · GPT-6.3 Astra (high) @openai + DeepSeek Flash (low) @deepseek · jobs 1/5",
   );
 });
 

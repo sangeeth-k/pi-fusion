@@ -29,21 +29,22 @@ Do not also install another copy into the same profile.
 
 ## Provider setup
 
-Authenticate each provider you intend to use:
+Start with Sign in with ChatGPT:
 
 ```text
-/login openai-codex
+/login openai
 /login vercel-ai-gateway
 /login baseten
 ```
 
-For Vercel AI Gateway, create a key restricted to Token Pass where possible. OpenAI Codex presets stay on `openai-codex`; `/fusion` may offer `openai` as an explicit alternate when that provider is authenticated, and only saves it after selection. An unavailable model is shown as unavailable rather than silently replaced.
+Choose “Sign in with ChatGPT” for `/login openai`. The optional `openai-codex` provider can be selected for all GPT presets and role models with `/fusion chatgpt-provider openai-codex`; authenticate it with `/login openai-codex`. Changing this setting does not switch the currently active Solo or Fusion model. For Vercel AI Gateway, create a key restricted to Token Pass where possible. An unavailable model is shown as unavailable rather than silently replaced.
 
 ## Commands
 
 - `/fusion` opens Solo, Fusion, Favorites, Subagents, Settings, and Status.
 - `/fusion solo <preset|provider/id[:effort]>` selects solo mode.
 - `/fusion pair <pairKey>` or `/fusion pair <leadRef> <sidekickRef>` selects a lead/sidekick pair.
+- `/fusion chatgpt-provider <openai|openai-codex>` changes the GPT provider; without an argument, it opens the selector.
 - `/fusion effort <lead|sidekick|roleName> <level>` changes thinking effort.
 - `/fusion subagents` and `/fusion subagents max <n>` configure role availability and concurrency.
 - `/fusion lead-tools <full|read-only>` controls write and shell tools available to the lead.
@@ -73,7 +74,7 @@ npm run test:native
 FUSION_LIVE=1 npm run test:live
 ```
 
-The integration suite uses Pi RPC mode and test-only scripted `streamSimple` providers registered under the built-in `openai-codex`, `vercel-ai-gateway`, and `baseten` IDs. Pi 1.12 accepts these registrations with a replacement model list, so the default preset IDs can be exercised without live credentials. Set `PI_BIN` to the resolved Pi CLI JavaScript entry point when testing a non-default installation. Live tests require provider credentials and never print their values.
+The integration suite uses Pi RPC mode and test-only scripted `streamSimple` providers registered under the built-in `openai`, `openai-codex`, `vercel-ai-gateway`, and `baseten` IDs. Pi 1.12 accepts these registrations with a replacement model list, so both default and alternate GPT preset IDs can be exercised without live credentials. Set `PI_BIN` to the resolved Pi CLI JavaScript entry point when testing a non-default installation. Live tests require provider credentials and never print their values.
 
 ## Support matrix
 
