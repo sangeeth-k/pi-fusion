@@ -1,0 +1,41 @@
+{
+  "openai-codex": [
+    {
+      "provider": "openai-codex",
+      "id": "gpt-6.3-astra",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      }
+    }
+  ],
+  "baseten": [
+    {
+      "provider": "baseten",
+      "id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      }
+    }
+  ],
+  "vercel-ai-gateway": [
+    {
+      "provider": "vercel-ai-gateway",
+      "id": "deepseek/deepseek-v4.1-flash",
+      "reasoning": true
+    }
+  ]
+}

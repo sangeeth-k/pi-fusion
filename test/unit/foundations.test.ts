@@ -18,8 +18,7 @@ import { formatFooter } from "../../src/status.ts";
 import { parseEffortCommand } from "../../src/commands.ts";
 import { providerHasAuth } from "../../src/provider-auth.ts";
 
-const projectRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
-const catalogPath = process.env.PI_FUSION_CATALOG ?? join(dirname(projectRoot), "pi-notes", "catalog.json");
+const catalogPath = join(dirname(fileURLToPath(import.meta.url)), "..", "fixtures", "catalog.json");
 
 function withTempDirectory(run: (directory: string) => void): void {
   const directory = mkdtempSync(join(os.tmpdir(), "pi-fusion unit Prüfung "));
