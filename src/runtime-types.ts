@@ -68,6 +68,7 @@ export interface FusionToolHandlers {
 
 export interface ModelCatalogAdapter {
   listAvailableModels(): ModelLike[];
+  listAllModels(): ModelLike[];
   findModel(provider: string, id: string): ModelLike | undefined;
   hasAuth(provider: string): boolean | Promise<boolean>;
   getSupportedEfforts(model: ModelLike): Effort[];

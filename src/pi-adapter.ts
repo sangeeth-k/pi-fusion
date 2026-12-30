@@ -35,6 +35,7 @@ import { bindToolExecution } from "./tool-execution.ts";
 export interface PiAdapter {
   getAgentDir(): string;
   listAvailableModels(context: ExtensionContext): ModelLike[];
+  listAllModels(context: ExtensionContext): ModelLike[];
   findModel(context: ExtensionContext, provider: string, id: string): ModelLike | undefined;
   hasAuth(context: ExtensionContext, provider: string): Promise<boolean>;
   supportedEfforts(model: ModelLike): Effort[];
@@ -102,6 +103,13 @@ export function createPiAdapter(pi: ExtensionAPI): PiAdapter {
     listAvailableModels(context) {
       try {
         return context.modelRegistry.getAvailable();
+      } catch {
+        return [];
+      }
+    },
+    listAllModels(context) {
+      try {
+        return context.modelRegistry.getAll();
       } catch {
         return [];
       }

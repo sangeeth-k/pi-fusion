@@ -18,18 +18,22 @@ export interface ModelRef {
   effort: Effort;
 }
 
-export interface SoloPreset {
+export interface SoloFavorite {
   key: string;
   label: string;
+  kind: "solo";
   model: ModelRef;
 }
 
-export interface PairPreset {
+export interface FusionFavorite {
   key: string;
   label: string;
+  kind: "fusion";
   lead: ModelRef;
   sidekick: ModelRef;
 }
+
+export type Favorite = SoloFavorite | FusionFavorite;
 
 export interface RoleConfig {
   enabled: boolean;
@@ -44,11 +48,13 @@ export type ActiveConfig =
   | null;
 
 export interface FusionConfig {
-  version: 2;
+  version: 3;
   active: ActiveConfig;
-  soloPresets: SoloPreset[];
-  pairPresets: PairPreset[];
-  favorites: string[];
+  favorites: Favorite[];
+  lastFusion: { lead: ModelRef; sidekick: ModelRef } | null;
+  lastSolo: ModelRef | null;
+  onboarded: boolean;
+  shortcuts: { toggleMode: string; swapRoles: string };
   leadTools: "full" | "read-only";
   handoffTimeoutSec: number;
   subagents: {
@@ -67,34 +73,15 @@ const EFFORTS: readonly Effort[] = ["off", "minimal", "low", "medium", "high", "
 const SAFE_ROLE_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "powershell", "edit", "write"]);
 const DANGEROUS_READ_ONLY_TOOLS = new Set(["edit", "write", "bash", "powershell"]);
 
-function model(provider: string, id: string, effort: Effort): ModelRef {
-  return { provider, id, effort };
-}
-
 export function defaultConfig(): FusionConfig {
-  const astra = model("openai", "gpt-6.3-astra", "high");
-  const sol = model("openai", "gpt-6.2-sol", "medium");
-  const tokenPass = model("vercel-ai-gateway", "deepseek/deepseek-v4.1-flash", "high");
-  const baseten = model("baseten", "deepseek-ai/DeepSeek-V4.1-Flash-1214", "high");
-  const pairs: PairPreset[] = [
-    { key: "astra+sol", label: "Astra + Sol", lead: astra, sidekick: sol },
-    { key: "astra+deepseek-tokenpass", label: "Astra + DeepSeek · Token Pass", lead: astra, sidekick: tokenPass },
-    { key: "astra+deepseek-baseten", label: "Astra + DeepSeek · Baseten", lead: astra, sidekick: baseten },
-    { key: "sol+deepseek-tokenpass", label: "Sol + DeepSeek · Token Pass", lead: sol, sidekick: tokenPass },
-    { key: "sol+deepseek-baseten", label: "Sol + DeepSeek · Baseten", lead: sol, sidekick: baseten },
-  ];
-
   return {
-    version: 2,
+    version: 3,
     active: null,
-    soloPresets: [
-      { key: "astra", label: "GPT-6.3 Astra", model: astra },
-      { key: "sol", label: "GPT-6.2 Sol", model: sol },
-      { key: "deepseek-tokenpass", label: "DeepSeek V4.1 Flash · Token Pass", model: tokenPass },
-      { key: "deepseek-baseten", label: "DeepSeek V4.1 Flash · Baseten", model: baseten },
-    ],
-    pairPresets: pairs,
     favorites: [],
+    lastFusion: null,
+    lastSolo: null,
+    onboarded: false,
+    shortcuts: { toggleMode: "alt+f", swapRoles: "alt+s" },
     leadTools: "full",
     handoffTimeoutSec: 1800,
     subagents: {
@@ -104,48 +91,6 @@ export function defaultConfig(): FusionConfig {
         tester: { enabled: true, model: null, tools: ["read", "grep", "find", "ls", "bash"], writable: false },
         reviewer: { enabled: true, model: null, tools: ["read", "grep", "find", "ls"], writable: false },
       },
-    },
-  };
-}
-
-function setChatGptRefProvider(ref: ModelRef, provider: "openai" | "openai-codex"): ModelRef {
-  return {
-    ...ref,
-    provider: ref.provider === "openai" || ref.provider === "openai-codex" ? provider : ref.provider,
-  };
-}
-
-export function setChatGptProvider(
-  config: FusionConfig,
-  provider: "openai" | "openai-codex",
-): FusionConfig {
-  return {
-    ...config,
-    active: config.active?.mode === "solo"
-      ? { mode: "solo", model: { ...config.active.model } }
-      : config.active?.mode === "fusion"
-        ? { mode: "fusion", lead: { ...config.active.lead }, sidekick: { ...config.active.sidekick } }
-        : null,
-    soloPresets: config.soloPresets.map((preset) => ({
-      ...preset,
-      model: setChatGptRefProvider(preset.model, provider),
-    })),
-    pairPresets: config.pairPresets.map((preset) => ({
-      ...preset,
-      lead: setChatGptRefProvider(preset.lead, provider),
-      sidekick: setChatGptRefProvider(preset.sidekick, provider),
-    })),
-    favorites: [...config.favorites],
-    subagents: {
-      ...config.subagents,
-      roles: Object.fromEntries(Object.entries(config.subagents.roles).map(([name, role]) => [
-        name,
-        {
-          ...role,
-          model: role.model ? setChatGptRefProvider(role.model, provider) : null,
-          tools: [...role.tools],
-        },
-      ])),
     },
   };
 }
@@ -164,7 +109,7 @@ function text(value: unknown, fallback: string): string {
 
 function safePresetKeyPath(pathParts: string[]): boolean {
   return pathParts.length === 3
-    && (pathParts[0] === "soloPresets" || pathParts[0] === "pairPresets")
+    && (pathParts[0] === "soloPresets" || pathParts[0] === "pairPresets" || pathParts[0] === "favorites")
     && pathParts[2] === "key";
 }
 
@@ -192,52 +137,33 @@ export function stripCredentialProperties(value: unknown): { value: unknown; str
   return { value: walk(value, []), stripped };
 }
 
-function parseModelRef(value: unknown, fallback: ModelRef): ModelRef {
-  if (!isRecord(value)) return { ...fallback };
+function parseModelRef(value: unknown, fallback?: ModelRef): ModelRef | undefined {
+  if (!isRecord(value)) return fallback ? { ...fallback } : undefined;
+  const provider = text(value.provider, fallback?.provider ?? "");
+  const id = text(value.id, fallback?.id ?? "");
+  if (!provider || !id) return fallback ? { ...fallback } : undefined;
   return {
-    provider: text(value.provider, fallback.provider),
-    id: text(value.id, fallback.id),
-    effort: isEffort(value.effort) ? value.effort : fallback.effort,
+    provider,
+    id,
+    effort: isEffort(value.effort) ? value.effort : fallback?.effort ?? "medium",
   };
 }
 
-function mergePresetList<T extends { key: string }>(
-  defaults: T[],
-  supplied: unknown,
-  parse: (value: unknown, fallback: T) => T | undefined,
-): T[] {
-  if (!Array.isArray(supplied)) return defaults;
-  const result = new Map(defaults.map((preset) => [preset.key, preset]));
-  for (const candidate of supplied) {
-    if (!isRecord(candidate)) continue;
-    const key = text(candidate.key, "");
-    if (!key) continue;
-    const fallback = result.get(key) ?? defaults[0] ?? ({ key } as T);
-    const updated = parse(candidate, fallback);
-    if (updated) result.set(key, updated);
+function parseFavorite(value: unknown): Favorite | undefined {
+  if (!isRecord(value)) return undefined;
+  const key = text(value.key, "");
+  const label = text(value.label, "");
+  if (!key || !label) return undefined;
+  if (value.kind === "solo") {
+    const model = parseModelRef(value.model);
+    return model ? { key, label, kind: "solo", model } : undefined;
   }
-  return [...result.values()];
-}
-
-function parseSoloPreset(value: unknown, fallback: SoloPreset): SoloPreset | undefined {
-  if (!isRecord(value)) return undefined;
-  return {
-    key: text(value.key, fallback.key),
-    label: text(value.label, fallback.label),
-    model: parseModelRef(value.model, fallback.model),
-  };
-}
-
-function parsePairPreset(value: unknown, fallback: PairPreset): PairPreset | undefined {
-  if (!isRecord(value)) return undefined;
-  const leadFallback = fallback.lead ?? model("openai", "gpt-6.3-astra", "high");
-  const sidekickFallback = fallback.sidekick ?? model("openai", "gpt-6.2-sol", "medium");
-  return {
-    key: text(value.key, fallback.key),
-    label: text(value.label, fallback.label),
-    lead: parseModelRef(value.lead, leadFallback),
-    sidekick: parseModelRef(value.sidekick, sidekickFallback),
-  };
+  if (value.kind === "fusion") {
+    const lead = parseModelRef(value.lead);
+    const sidekick = parseModelRef(value.sidekick);
+    return lead && sidekick ? { key, label, kind: "fusion", lead, sidekick } : undefined;
+  }
+  return undefined;
 }
 
 function parseRole(name: string, value: unknown, fallback: RoleConfig): RoleConfig | undefined {
@@ -255,69 +181,80 @@ function parseRole(name: string, value: unknown, fallback: RoleConfig): RoleConf
   }
   return {
     enabled: typeof value.enabled === "boolean" ? value.enabled : fallback.enabled,
-    model: value.model === null ? null : value.model === undefined ? fallback.model : parseModelRef(value.model, fallback.model ?? model("openai", "gpt-6.3-astra", "high")),
+    model: value.model === null ? null : value.model === undefined ? fallback.model : parseModelRef(value.model) ?? null,
     tools,
     writable,
   };
 }
 
-function parseActive(value: unknown, fallback: ActiveConfig): ActiveConfig {
-  if (value === null) return null;
-  if (!isRecord(value)) return fallback;
+function parseActive(value: unknown): ActiveConfig {
+  if (value === null || value === undefined) return null;
+  if (!isRecord(value)) return null;
   if (value.mode === "solo") {
-    const defaultModel = fallback?.mode === "solo" ? fallback.model : model("openai", "gpt-6.3-astra", "high");
-    return { mode: "solo", model: parseModelRef(value.model, defaultModel) };
+    const model = parseModelRef(value.model);
+    return model ? { mode: "solo", model } : null;
   }
   if (value.mode === "fusion") {
-    const defaultLead = fallback?.mode === "fusion" ? fallback.lead : model("openai", "gpt-6.3-astra", "high");
-    const defaultSidekick = fallback?.mode === "fusion" ? fallback.sidekick : model("openai", "gpt-6.2-sol", "medium");
-    return {
-      mode: "fusion",
-      lead: parseModelRef(value.lead, defaultLead),
-      sidekick: parseModelRef(value.sidekick, defaultSidekick),
-    };
+    const lead = parseModelRef(value.lead);
+    const sidekick = parseModelRef(value.sidekick);
+    return lead && sidekick ? { mode: "fusion", lead, sidekick } : null;
   }
-  return fallback;
+  return null;
 }
 
-function migrateLegacyPresetRef(value: unknown): unknown {
-  if (
-    !isRecord(value)
-    || value.provider !== "openai-codex"
-    || !["gpt-6.3-astra", "gpt-6.2-sol"].includes(typeof value.id === "string" ? value.id : "")
-  ) return value;
-  return { ...value, provider: "openai" };
-}
-
-function migrateLegacyPresetProviders(raw: Record<string, unknown>): {
-  soloPresets: unknown;
-  pairPresets: unknown;
-} {
-  return {
-    soloPresets: Array.isArray(raw.soloPresets)
-      ? raw.soloPresets.map((preset) => isRecord(preset)
-        ? { ...preset, model: migrateLegacyPresetRef(preset.model) }
-        : preset)
-      : raw.soloPresets,
-    pairPresets: Array.isArray(raw.pairPresets)
-      ? raw.pairPresets.map((preset) => isRecord(preset)
-        ? {
-          ...preset,
-          lead: migrateLegacyPresetRef(preset.lead),
-          sidekick: migrateLegacyPresetRef(preset.sidekick),
-        }
-        : preset)
-      : raw.pairPresets,
+function migrateLegacyFavorites(raw: Record<string, unknown>): Favorite[] {
+  const savedKeys = new Set(
+    Array.isArray(raw.favorites)
+      ? raw.favorites.filter((entry): entry is string => typeof entry === "string")
+      : [],
+  );
+  const favorites: Favorite[] = [];
+  const seen = new Set<string>();
+  const add = (favorite: Favorite | undefined) => {
+    if (!favorite || !savedKeys.has(favorite.key) || seen.has(favorite.key)) return;
+    favorites.push(favorite);
+    seen.add(favorite.key);
   };
+  if (Array.isArray(raw.soloPresets)) {
+    for (const preset of raw.soloPresets) {
+      if (!isRecord(preset)) continue;
+      const model = parseModelRef(preset.model);
+      add(model ? {
+        key: text(preset.key, ""),
+        label: text(preset.label, text(preset.key, "")),
+        kind: "solo",
+        model,
+      } : undefined);
+    }
+  }
+  if (Array.isArray(raw.pairPresets)) {
+    for (const preset of raw.pairPresets) {
+      if (!isRecord(preset)) continue;
+      const lead = parseModelRef(preset.lead);
+      const sidekick = parseModelRef(preset.sidekick);
+      add(lead && sidekick ? {
+        key: text(preset.key, ""),
+        label: text(preset.label, text(preset.key, "")),
+        kind: "fusion",
+        lead,
+        sidekick,
+      } : undefined);
+    }
+  }
+  return favorites;
 }
 
 export function validateConfig(input: unknown): FusionConfig {
   const clean = stripCredentialProperties(input).value;
   const raw = isRecord(clean) ? clean : {};
   const defaults = defaultConfig();
-  const presetInput = raw.version === 2 ? raw : migrateLegacyPresetProviders(raw);
-  const soloPresets = mergePresetList(defaults.soloPresets, presetInput.soloPresets, parseSoloPreset);
-  const pairPresets = mergePresetList(defaults.pairPresets, presetInput.pairPresets, parsePairPreset);
+  const legacy = raw.version !== 3;
+  const active = parseActive(raw.active);
+  const favorites = legacy
+    ? migrateLegacyFavorites(raw)
+    : Array.isArray(raw.favorites)
+      ? [...new Map(raw.favorites.map(parseFavorite).filter((item): item is Favorite => Boolean(item)).map((item) => [item.key, item])).values()]
+      : [];
   const roles: Record<string, RoleConfig> = { ...defaults.subagents.roles };
 
   if (isRecord(raw.subagents) && isRecord(raw.subagents.roles)) {
@@ -329,25 +266,58 @@ export function validateConfig(input: unknown): FusionConfig {
     }
   }
 
-  const favorites = Array.isArray(raw.favorites)
-    ? [...new Set(raw.favorites.filter((entry): entry is string => typeof entry === "string"))]
-    : defaults.favorites;
   const numericLimit = isRecord(raw.subagents) ? Number(raw.subagents.maxConcurrent) : Number.NaN;
   const maxConcurrent = Number.isFinite(numericLimit)
     ? Math.max(1, Math.min(16, Math.trunc(numericLimit)))
     : defaults.subagents.maxConcurrent;
   const timeout = Number(raw.handoffTimeoutSec);
+  const rawLastFusion = isRecord(raw.lastFusion) ? {
+    lead: parseModelRef(raw.lastFusion.lead),
+    sidekick: parseModelRef(raw.lastFusion.sidekick),
+  } : undefined;
+  const lastFusion = rawLastFusion?.lead && rawLastFusion.sidekick
+    ? { lead: rawLastFusion.lead, sidekick: rawLastFusion.sidekick }
+    : !legacy && active?.mode === "fusion"
+      ? { lead: { ...active.lead }, sidekick: { ...active.sidekick } }
+      : legacy && active?.mode === "fusion"
+        ? { lead: { ...active.lead }, sidekick: { ...active.sidekick } }
+        : null;
 
   return {
-    version: 2,
-    active: parseActive(raw.active, defaults.active),
-    soloPresets,
-    pairPresets,
+    version: 3,
+    active,
     favorites,
+    lastFusion,
+    lastSolo: parseModelRef(raw.lastSolo) ?? (active?.mode === "solo" ? { ...active.model } : null),
+    onboarded: typeof raw.onboarded === "boolean" && !legacy
+      ? raw.onboarded
+      : raw.active !== undefined && raw.active !== null,
+    shortcuts: {
+      toggleMode: text(isRecord(raw.shortcuts) ? raw.shortcuts.toggleMode : undefined, defaults.shortcuts.toggleMode),
+      swapRoles: text(isRecord(raw.shortcuts) ? raw.shortcuts.swapRoles : undefined, defaults.shortcuts.swapRoles),
+    },
     leadTools: raw.leadTools === "read-only" ? "read-only" : "full",
     handoffTimeoutSec: Number.isFinite(timeout) && timeout > 0 ? Math.trunc(timeout) : defaults.handoffTimeoutSec,
     subagents: { maxConcurrent, roles },
   };
+}
+
+export function toggleRoleTool(name: string, role: RoleConfig, tool: string, enabled: boolean): RoleConfig {
+  if (!SAFE_ROLE_TOOLS.has(tool)) return { ...role, tools: [...role.tools] };
+  const tools = new Set(role.tools);
+  if (enabled) tools.add(tool);
+  else tools.delete(tool);
+  let writable = role.writable;
+  if (enabled && (tool === "edit" || tool === "write" || ((tool === "bash" || tool === "powershell") && (name === "explorer" || name === "reviewer")))) {
+    writable = true;
+  } else if (
+    !tools.has("edit")
+    && !tools.has("write")
+    && !((name === "explorer" || name === "reviewer") && (tools.has("bash") || tools.has("powershell")))
+  ) {
+    writable = false;
+  }
+  return { ...role, tools: [...tools], writable };
 }
 
 export function loadConfig(configPath: string, now = Date.now()): ConfigLoadResult {
@@ -363,13 +333,13 @@ export function loadConfig(configPath: string, now = Date.now()): ConfigLoadResu
       return {
         config: defaultConfig(),
         backupPath,
-        warning: `Fusion config was invalid and has been backed up to ${backupPath}; defaults are active.`,
+        warning: `pi-fusion settings were invalid and have been backed up to ${backupPath}; defaults are active.`,
       };
     } catch {
       const reason = error instanceof Error ? error.message : "unknown parse error";
       return {
         config: defaultConfig(),
-        warning: `Fusion config was invalid (${reason}); defaults are active and the backup could not be created.`,
+        warning: `pi-fusion settings were invalid (${reason}); defaults are active and the backup could not be created.`,
       };
     }
   }
@@ -377,7 +347,7 @@ export function loadConfig(configPath: string, now = Date.now()): ConfigLoadResu
   const cleaned = stripCredentialProperties(raw);
   const config = validateConfig(cleaned.value);
   return cleaned.stripped
-    ? { config, warning: "Credential-like fields were removed from the Fusion config." }
+    ? { config, warning: "Credential-like fields were removed from pi-fusion settings." }
     : { config };
 }
 

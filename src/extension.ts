@@ -11,34 +11,40 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Usage } from "@earendil-works/pi-ai";
 import {
-  defaultConfig,
   loadConfig,
   saveConfig,
-  setChatGptProvider,
+  toggleRoleTool,
   validateConfig,
   type ActiveConfig,
   type Effort,
+  type Favorite,
   type FusionConfig,
   type ModelRef,
-  type PairPreset,
   type RoleConfig,
-  type SoloPreset,
 } from "./config.ts";
 import { allowedTools, childSessionFile } from "./agents.ts";
-import { parseEffortCommand } from "./commands.ts";
+import {
+  getArgumentCompletions,
+  HANDOFF_TIMEOUT_OPTIONS,
+  parseEffortCommand,
+  swapFusion,
+  timeoutForOption,
+  toggleModeState,
+} from "./commands.ts";
 import { JobManager, type JobRecord } from "./jobs.ts";
 import { WriterLock } from "./lock.ts";
 import { appendLog } from "./log.ts";
-import { clampEffort, formatModel, parseModelRef, resolveRef, type ModelLike } from "./models.ts";
+import { clampEffort, parseModelRef, resolveRef, type ModelLike } from "./models.ts";
 import { loadedEntryPath, resolveAgentDir, fusionPaths } from "./paths.ts";
 import { LEAD_FUSION_PROMPT, SUBAGENT_LEAD_PROMPT, ROLE_PROMPTS, CUSTOM_ROLE_PROMPT } from "./prompts.ts";
 import { createPiAdapter } from "./pi-adapter.ts";
 import { SidekickManager } from "./sidekick.ts";
 import type { ChildAgentSpec, FusionToolInvocation, UsageTotals } from "./runtime-types.ts";
-import { formatFooter } from "./status.ts";
+import { formatCost, formatDuration, formatFooter, formatJobDetails, formatJobLine } from "./status.ts";
+import { LEAD_ROLE, SIDEKICK_ROLE, SOLO_MODE } from "./ui-text.ts";
 
-const TOOL_NAMES = new Set(["fusion_sidekick", "fusion_subagent", "fusion_jobs"]);
 const LEAD_WRITE_TOOLS = new Set(["edit", "write", "bash", "powershell"]);
+const FUSION_TOOL_NAMES = new Set(["fusion_sidekick", "fusion_subagent", "fusion_jobs"]);
 
 interface JobSpec {
   model: ModelLike;
@@ -78,21 +84,6 @@ function currentModelRef(ctx: ExtensionContext, effort?: Effort): ModelRef | und
   };
 }
 
-function modelLabel(model: ModelLike, effort: Effort): string {
-  return formatModel(model, effort);
-}
-
-function isModelLike(value: unknown): value is ModelLike {
-  return value !== null && typeof value === "object"
-    && typeof (value as ModelLike).provider === "string"
-    && typeof (value as ModelLike).id === "string";
-}
-
-function jobLine(job: JobRecord): string {
-  const progress = job.progress ? ` — ${job.progress}` : "";
-  return `${job.id} · ${job.role} · ${job.status}${progress}`;
-}
-
 export default function fusionExtension(pi: ExtensionAPI): void {
   const adapter = createPiAdapter(pi);
   const agentDir = adapter.getAgentDir()
@@ -108,6 +99,10 @@ export default function fusionExtension(pi: ExtensionAPI): void {
   let lastWarning = loadedConfig.warning;
   const lock = new WriterLock(paths.locks);
   const jobSpecs = new Map<string, JobSpec>();
+  let handoffCount = 0;
+  let handoffStartedAt = 0;
+  let handoffProgress = "working";
+  let activityTimer: ReturnType<typeof setInterval> | undefined;
 
   const recordUsage = (kind: string, model: ModelLike, usage: UsageTotals, note?: string) => {
     const record: UsageRecord = {
@@ -169,7 +164,7 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       config = validateConfig(config);
       saveConfig(paths.config, config);
     } catch (error) {
-      if (ctx) notify(ctx, `Could not save Fusion config: ${error instanceof Error ? error.message : String(error)}`, "error");
+      if (ctx) notify(ctx, `Could not save pi-fusion settings: ${error instanceof Error ? error.message : String(error)}`, "error");
     }
   };
 
@@ -180,122 +175,74 @@ export default function fusionExtension(pi: ExtensionAPI): void {
     (model) => adapter.supportedEfforts(model),
   );
 
-  const resolveOpenAiChoice = async (
-    ref: ModelRef,
-    ctx: ExtensionContext,
-  ): Promise<{ ref: ModelRef; model?: ModelLike; hint?: string }> => {
-    const first = await resolve(ref, ctx);
-    if (first.ok) return { ref: { ...ref, effort: first.effort }, model: first.model };
-    if (
-      first.reason !== "no-auth"
-      || (ref.provider !== "openai" && ref.provider !== "openai-codex")
-      || !ctx.hasUI
-    ) {
-      return { ref, hint: first.hint };
+  const selectModel = async (ctx: ExtensionContext, title: string): Promise<ModelLike | undefined> => {
+    if (!ctx.hasUI) return undefined;
+    const ready = adapter.listAvailableModels(ctx).sort((left, right) => (
+      left.provider.localeCompare(right.provider)
+      || (left.name ?? left.id).localeCompare(right.name ?? right.id)
+    ));
+    const all = adapter.listAllModels(ctx);
+    const providers = [...new Set(all.map((model) => model.provider))].sort();
+    const needsLogin = (await Promise.all(providers.map(async (provider) => (
+      await adapter.hasAuth(ctx, provider) ? undefined : provider
+    )))).filter((provider): provider is string => Boolean(provider));
+    const options = ready.map((model) => `${model.name ?? model.id} · ${model.provider}/${model.id}`);
+    const loginOption = "Show providers that need login…";
+    if (needsLogin.length) options.push(loginOption);
+    if (options.length === 0) {
+      notify(ctx, "No models are available. Run /login to sign in to a provider.", "warning");
+      return undefined;
     }
-    const otherProvider = ref.provider === "openai" ? "openai-codex" : "openai";
-    if (!(await adapter.hasAuth(ctx, otherProvider))) return { ref, hint: first.hint };
-    const otherModels = adapter.listAvailableModels(ctx).filter((model) => model.provider === otherProvider);
-    if (otherModels.length === 0) return { ref, hint: first.hint };
-    const confirmed = await ctx.ui.confirm(
-      `${ref.provider} has no credentials. Choose a ${otherProvider} provider model explicitly instead?`,
-      "The provider choice will be saved to the selected preset when applicable.",
-    );
-    if (!confirmed) return { ref, hint: first.hint };
-    const selected = await selectModel(ctx, `Choose an ${otherProvider} model`, otherModels);
-    if (!selected) return { ref, hint: first.hint };
-    return {
-      ref: { provider: selected.provider, id: selected.id, effort: ref.effort },
-      model: selected,
-    };
-  };
-
-  const applyChatGptProvider = (provider: "openai" | "openai-codex", ctx: ExtensionContext) => {
-    config = setChatGptProvider(config, provider);
-    save(ctx);
-    const activeRefs = config.active?.mode === "solo"
-      ? [config.active.model]
-      : config.active?.mode === "fusion"
-        ? [config.active.lead, config.active.sidekick]
-        : [];
-    const activeOtherProvider = activeRefs.find((ref) =>
-      (ref.provider === "openai" || ref.provider === "openai-codex") && ref.provider !== provider
-    );
-    if (activeOtherProvider) {
-      notify(
-        ctx,
-        `ChatGPT provider set to ${provider}. Active model ${activeOtherProvider.provider}/${activeOtherProvider.id} was not changed; reselect it from /fusion to switch.`,
-      );
-    } else {
-      notify(ctx, `ChatGPT provider set to ${provider}.`);
+    while (true) {
+      const selected = await ctx.ui.select(title, options);
+      if (!selected) return undefined;
+      if (selected === loginOption) {
+        const loginChoices = needsLogin.map((provider) => `${provider} — run /login ${provider}`);
+        const loginSelected = await ctx.ui.select("Providers that need login", loginChoices);
+        const provider = loginChoices.indexOf(loginSelected ?? "");
+        if (provider >= 0) {
+          const name = needsLogin[provider];
+          notify(ctx, `Run /login ${name} to sign in, then return here.`);
+        }
+        continue;
+      }
+      const index = options.indexOf(selected);
+      if (index >= 0 && index < ready.length) return ready[index];
     }
   };
 
-  const chooseChatGptProvider = async (ctx: ExtensionContext) => {
-    if (!ctx.hasUI) {
-      notify(ctx, "Usage: /fusion chatgpt-provider <openai|openai-codex>", "warning");
-      return;
-    }
-    const currentProvider = config.soloPresets.find((preset) => preset.key === "astra")?.model.provider;
-    const choices = [
-      {
-        provider: "openai" as const,
-        label: `openai (Sign in with ChatGPT)${currentProvider === "openai" ? " · current" : ""}`,
-      },
-      {
-        provider: "openai-codex" as const,
-        label: `openai-codex (Codex, ChatGPT Plus/Pro)${currentProvider === "openai-codex" ? " · current" : ""}`,
-      },
-    ];
-    const selected = await ctx.ui.select("ChatGPT provider", choices.map((choice) => choice.label));
-    const choice = choices.find((candidate) => candidate.label === selected);
-    if (choice) applyChatGptProvider(choice.provider, ctx);
-  };
-
-  const selectModel = async (
-    ctx: ExtensionContext,
-    title: string,
-    modelOptions = adapter.listAvailableModels(ctx),
-  ): Promise<ModelLike | undefined> => {
-    if (!ctx.hasUI || modelOptions.length === 0) return undefined;
-    const options = modelOptions.map((model) => `${model.provider}/${model.id} · ${model.name ?? model.id}`);
-    const selected = await ctx.ui.select(title, options);
-    if (!selected) return undefined;
-    const index = options.indexOf(selected);
-    return index >= 0 ? modelOptions[index] : undefined;
-  };
-
-  const selectEffort = async (ctx: ExtensionContext, model: ModelLike, current: Effort): Promise<Effort> => {
+  const selectEffort = async (ctx: ExtensionContext, model: ModelLike, current: Effort): Promise<Effort | undefined> => {
     const levels = adapter.supportedEfforts(model);
     const clamped = clampEffort(model, current, (candidate) => adapter.supportedEfforts(candidate));
     if (!ctx.hasUI || levels.length < 2) return clamped;
     const selected = await ctx.ui.select(`Thinking effort for ${model.name ?? model.id}`, levels);
-    return selected && levels.includes(selected as Effort) ? selected as Effort : clamped;
+    return selected && levels.includes(selected as Effort) ? selected as Effort : undefined;
   };
 
   const displayModel = (ref: ModelRef, ctx: ExtensionContext): string => {
     const model = adapter.findModel(ctx, ref.provider, ref.id);
-    return model ? modelLabel(model, ref.effort) : `${ref.id} (${ref.effort}) @${ref.provider}`;
+    return model?.name ?? ref.id;
   };
 
   const statusText = (ctx: ExtensionContext): string => {
     const running = jobs.list().filter((job) => job.status === "running").length;
     if (config.active?.mode === "fusion") {
-      const lead = adapter.findModel(ctx, config.active.lead.provider, config.active.lead.id);
-      const sidekickModel = adapter.findModel(ctx, config.active.sidekick.provider, config.active.sidekick.id);
-      if (lead && sidekickModel) {
-        return formatFooter({
-          mode: "fusion",
-          lead: { model: lead, effort: config.active.lead.effort },
-          sidekick: { model: sidekickModel, effort: config.active.sidekick.effort },
-          jobsRunning: running,
-          maxConcurrent: config.subagents.maxConcurrent,
-        });
-      }
-      return `Fusion · ${displayModel(config.active.lead, ctx)} + ${displayModel(config.active.sidekick, ctx)} · jobs ${running}/${config.subagents.maxConcurrent}`;
+      const lead = adapter.findModel(ctx, config.active.lead.provider, config.active.lead.id)
+        ?? { provider: config.active.lead.provider, id: config.active.lead.id };
+      const sidekickModel = adapter.findModel(ctx, config.active.sidekick.provider, config.active.sidekick.id)
+        ?? { provider: config.active.sidekick.provider, id: config.active.sidekick.id };
+      return formatFooter({
+        mode: "fusion",
+        lead: { model: lead, effort: config.active.lead.effort },
+        sidekick: { model: sidekickModel, effort: config.active.sidekick.effort },
+        jobsRunning: running,
+        maxConcurrent: config.subagents.maxConcurrent,
+      });
     }
     const active = config.active?.mode === "solo" ? config.active.model : currentModelRef(ctx);
-    const soloModel = active ? adapter.findModel(ctx, active.provider, active.id) : undefined;
+    const soloModel = active
+      ? adapter.findModel(ctx, active.provider, active.id) ?? { provider: active.provider, id: active.id }
+      : undefined;
     return formatFooter({
       mode: "solo",
       solo: soloModel && active ? { model: soloModel, effort: active.effort } : undefined,
@@ -304,15 +251,50 @@ export default function fusionExtension(pi: ExtensionAPI): void {
     });
   };
 
+  const jobLine = (job: JobRecord, now = Date.now()): string => (
+    formatJobLine(job, jobSpecs.get(job.id)?.model.name ?? jobSpecs.get(job.id)?.model.id ?? "model", now)
+  );
+
+  const refreshActivity = (ctx: ExtensionContext) => {
+    const now = Date.now();
+    const runningJobs = jobs.list().filter((job) => job.status === "running");
+    const lines: string[] = [];
+    if (handoffCount > 0) {
+      const ref = config.active?.mode === "fusion" ? config.active.sidekick : undefined;
+      const modelName = ref ? displayModel(ref, ctx) : "model";
+      const progress = handoffProgress.replace(/\s+/g, " ").slice(0, 60);
+      lines.push(`Sidekick · ${modelName} · ${progress} · ${formatDuration(now - handoffStartedAt)}`);
+    }
+    const roleIndexes = new Map<string, number>();
+    for (const job of runningJobs) {
+      const index = roleIndexes.get(job.role) ?? 0;
+      roleIndexes.set(job.role, index + 1);
+      const spec = jobSpecs.get(job.id);
+      const modelName = spec?.model.name ?? spec?.model.id ?? "model";
+      const roleName = `${job.role.slice(0, 1).toUpperCase()}${job.role.slice(1)} #${index + 1}`;
+      const progress = job.progress.replace(/\s+/g, " ").slice(0, 60);
+      lines.push(`${roleName} · ${modelName} · ${progress} · ${formatDuration(now - job.createdAt)}`);
+    }
+    ctx.ui.setWidget("fusion-activity", lines.length ? lines : undefined);
+    if (lines.length && !activityTimer) {
+      activityTimer = setInterval(() => {
+        if (currentContext) refreshActivity(currentContext);
+      }, 1000);
+      activityTimer.unref?.();
+    } else if (!lines.length && activityTimer) {
+      clearInterval(activityTimer);
+      activityTimer = undefined;
+    }
+  };
+
   const refreshUi = (ctx: ExtensionContext) => {
     ctx.ui.setStatus("fusion", statusText(ctx));
-    const running = jobs.list().filter((job) => job.status === "running" || job.status === "queued");
-    ctx.ui.setWidget("fusion-jobs", running.length ? running.map(jobLine) : undefined);
+    refreshActivity(ctx);
   };
 
   const captureBaseTools = () => {
     if (baseToolsCaptured) return;
-    baseTools = pi.getActiveTools().filter((name) => !TOOL_NAMES.has(name));
+    baseTools = pi.getActiveTools().filter((name) => !FUSION_TOOL_NAMES.has(name));
     baseToolsCaptured = true;
   };
 
@@ -339,11 +321,11 @@ export default function fusionExtension(pi: ExtensionAPI): void {
   const applySolo = async (
     ref: ModelRef,
     ctx: ExtensionContext,
-    options: { savePreset?: string; record?: boolean; persist?: boolean } = {},
+    options: { record?: boolean; persist?: boolean } = {},
   ): Promise<boolean> => {
-    const choice = await resolveOpenAiChoice(ref, ctx);
-    if (!choice.model) {
-      notify(ctx, choice.hint ?? `Model ${ref.provider}/${ref.id} is unavailable.`, "warning");
+    const choice = await resolve(ref, ctx);
+    if (!choice.ok) {
+      notify(ctx, choice.hint, "warning");
       return false;
     }
     ownModelChange = true;
@@ -354,16 +336,15 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       ownModelChange = false;
     }
     if (!selected) {
-      notify(ctx, `Provider ${choice.ref.provider} has no usable credentials; run /login ${choice.ref.provider}.`, "warning");
+      notify(ctx, `This model is unavailable. Run /login ${ref.provider} to sign in.`, "warning");
       return false;
     }
-    const effort = clampEffort(choice.model, choice.ref.effort, (model) => adapter.supportedEfforts(model));
+    const effort = choice.effort;
     pi.setThinkingLevel(effort as never);
-    config.active = { mode: "solo", model: { ...choice.ref, effort } };
-    if (options.savePreset) {
-      const preset = config.soloPresets.find((item) => item.key === options.savePreset);
-      if (preset) preset.model = { ...choice.ref, effort };
-    }
+    const selectedRef = { ...ref, effort };
+    config.active = { mode: "solo", model: selectedRef };
+    config.lastSolo = { ...selectedRef };
+    config.onboarded = true;
     if (options.persist !== false) save(ctx);
     if (options.record !== false) appendState(config.active);
     updateTools(ctx);
@@ -374,16 +355,16 @@ export default function fusionExtension(pi: ExtensionAPI): void {
     leadRef: ModelRef,
     sidekickRef: ModelRef,
     ctx: ExtensionContext,
-    options: { savePreset?: string; record?: boolean; persist?: boolean } = {},
+    options: { record?: boolean; persist?: boolean } = {},
   ): Promise<boolean> => {
-    const leadChoice = await resolveOpenAiChoice(leadRef, ctx);
-    if (!leadChoice.model) {
-      notify(ctx, leadChoice.hint ?? `Lead model ${leadRef.provider}/${leadRef.id} is unavailable.`, "warning");
+    const leadChoice = await resolve(leadRef, ctx);
+    if (!leadChoice.ok) {
+      notify(ctx, leadChoice.hint, "warning");
       return false;
     }
-    const sidekickChoice = await resolveOpenAiChoice(sidekickRef, ctx);
-    if (!sidekickChoice.model) {
-      notify(ctx, sidekickChoice.hint ?? `Sidekick model ${sidekickRef.provider}/${sidekickRef.id} is unavailable.`, "warning");
+    const sidekickChoice = await resolve(sidekickRef, ctx);
+    if (!sidekickChoice.ok) {
+      notify(ctx, sidekickChoice.hint, "warning");
       return false;
     }
     ownModelChange = true;
@@ -394,24 +375,17 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       ownModelChange = false;
     }
     if (!selected) {
-      notify(ctx, `Provider ${leadChoice.ref.provider} has no usable credentials; run /login ${leadChoice.ref.provider}.`, "warning");
+      notify(ctx, `This model is unavailable. Run /login ${leadRef.provider} to sign in.`, "warning");
       return false;
     }
-    const leadEffort = clampEffort(leadChoice.model, leadChoice.ref.effort, (model) => adapter.supportedEfforts(model));
-    const sidekickEffort = clampEffort(sidekickChoice.model, sidekickChoice.ref.effort, (model) => adapter.supportedEfforts(model));
-    pi.setThinkingLevel(leadEffort as never);
+    pi.setThinkingLevel(leadChoice.effort as never);
     config.active = {
       mode: "fusion",
-      lead: { ...leadChoice.ref, effort: leadEffort },
-      sidekick: { ...sidekickChoice.ref, effort: sidekickEffort },
+      lead: { ...leadRef, effort: leadChoice.effort },
+      sidekick: { ...sidekickRef, effort: sidekickChoice.effort },
     };
-    if (options.savePreset) {
-      const preset = config.pairPresets.find((item) => item.key === options.savePreset);
-      if (preset) {
-        preset.lead = { ...leadChoice.ref, effort: leadEffort };
-        preset.sidekick = { ...sidekickChoice.ref, effort: sidekickEffort };
-      }
-    }
+    config.onboarded = true;
+    config.lastFusion = { lead: { ...config.active.lead }, sidekick: { ...config.active.sidekick } };
     if (options.persist !== false) save(ctx);
     if (options.record !== false) appendState(config.active);
     updateTools(ctx);
@@ -446,143 +420,183 @@ export default function fusionExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const chooseSoloPreset = async (preset: SoloPreset, ctx: ExtensionContext): Promise<ModelRef | undefined> => {
-    const choice = await resolveOpenAiChoice(preset.model, ctx);
-    if (!choice.model) {
-      notify(ctx, choice.hint ?? `${preset.label} is unavailable.`, "warning");
-      return undefined;
-    }
-    const effort = await selectEffort(ctx, choice.model, choice.ref.effort);
-    if (choice.ref.provider !== preset.model.provider || choice.ref.id !== preset.model.id) {
-      preset.model = { ...choice.ref, effort };
-      save(ctx);
-    }
-    return { ...choice.ref, effort };
+  const refFor = (model: ModelLike, effort: Effort): ModelRef => ({
+    provider: model.provider,
+    id: model.id,
+    effort,
+  });
+
+  const defaultSoloLabel = (ref: ModelRef, ctx: ExtensionContext) => displayModel(ref, ctx);
+  const defaultFusionLabel = (lead: ModelRef, sidekickModel: ModelRef, ctx: ExtensionContext) => (
+    `${displayModel(lead, ctx)} + ${displayModel(sidekickModel, ctx)}`
+  );
+
+  const askFavorite = async (
+    kind: "solo" | "fusion",
+    labelDefault: string,
+    ctx: ExtensionContext,
+  ): Promise<{ key: string; label: string; kind: "solo" | "fusion" } | null | undefined> => {
+    if (!ctx.hasUI) return null;
+    const decision = await ctx.ui.select("Save this as a favorite?", ["Yes", "No"]);
+    if (decision === undefined) return undefined;
+    if (decision !== "Yes") return null;
+    const entered = await ctx.ui.input("Favorite label:", labelDefault);
+    if (entered === undefined) return undefined;
+    const label = entered.trim() || labelDefault;
+    return { key: `favorite-${randomBytes(4).toString("hex")}`, label, kind };
   };
 
-  const choosePairPreset = async (preset: PairPreset, ctx: ExtensionContext): Promise<{ lead: ModelRef; sidekick: ModelRef } | undefined> => {
-    const leadChoice = await resolveOpenAiChoice(preset.lead, ctx);
-    if (!leadChoice.model) {
-      notify(ctx, leadChoice.hint ?? `${preset.label} lead is unavailable.`, "warning");
-      return undefined;
-    }
-    const sidekickChoice = await resolveOpenAiChoice(preset.sidekick, ctx);
-    if (!sidekickChoice.model) {
-      notify(ctx, sidekickChoice.hint ?? `${preset.label} sidekick is unavailable.`, "warning");
-      return undefined;
-    }
-    const lead = await selectEffort(ctx, leadChoice.model, leadChoice.ref.effort);
-    const sidekickEffort = await selectEffort(ctx, sidekickChoice.model, sidekickChoice.ref.effort);
-    preset.lead = { ...leadChoice.ref, effort: lead };
-    preset.sidekick = { ...sidekickChoice.ref, effort: sidekickEffort };
+  const addFavorite = (favorite: Favorite, ctx: ExtensionContext) => {
+    config.favorites.push(favorite);
     save(ctx);
-    return { lead: preset.lead, sidekick: preset.sidekick };
+    notify(ctx, `Saved ${favorite.label} as a favorite.`);
   };
 
-  const saveSoloFavorite = async (ref: ModelRef, ctx: ExtensionContext) => {
-    if (!ctx.hasUI || !(await ctx.ui.confirm("Save this custom model as a favorite?", ref.provider))) return;
-    const label = await ctx.ui.input("Favorite label:", `${ref.provider}/${ref.id}`);
-    if (!label) return;
-    const key = `custom-${randomBytes(3).toString("hex")}`;
-    config.soloPresets.push({ key, label, model: ref });
-    config.favorites.push(key);
-    save(ctx);
-    notify(ctx, `Saved ${label} as a Fusion favorite.`);
-  };
-
-  const savePairFavorite = async (lead: ModelRef, sidekickRef: ModelRef, ctx: ExtensionContext) => {
-    if (!ctx.hasUI || !(await ctx.ui.confirm("Save this custom pair as a favorite?", `${lead.provider} + ${sidekickRef.provider}`))) return;
-    const label = await ctx.ui.input("Favorite label:", `${lead.provider}/${lead.id} + ${sidekickRef.provider}/${sidekickRef.id}`);
-    if (!label) return;
-    const key = `custom-${randomBytes(3).toString("hex")}`;
-    config.pairPresets.push({ key, label, lead, sidekick: sidekickRef });
-    config.favorites.push(key);
-    save(ctx);
-    notify(ctx, `Saved ${label} as a Fusion favorite.`);
+  const pickSolo = async (ctx: ExtensionContext): Promise<ModelRef | undefined> => {
+    const model = await selectModel(ctx, "Choose a Solo model");
+    if (!model) return undefined;
+    const effort = await selectEffort(ctx, model, "high");
+    return effort ? refFor(model, effort) : undefined;
   };
 
   const soloPicker = async (ctx: ExtensionContext) => {
-    const options = [
-      ...await Promise.all(config.soloPresets.map(async (preset) => {
-        const resolution = await resolve(preset.model, ctx);
-        return `${preset.key} · ${preset.label}${resolution.ok ? "" : ` (unavailable: ${resolution.reason})`}`;
-      })),
-      "Custom model…",
-    ];
-    const selected = await ctx.ui.select("Choose a Solo preset", options);
-    if (!selected) return;
-    if (selected === "Custom model…") {
-      const model = await selectModel(ctx, "Choose a model");
-      if (!model) return;
-      const effort = await selectEffort(ctx, model, "high");
-      const ref = { provider: model.provider, id: model.id, effort };
-      if (await applySolo(ref, ctx)) await saveSoloFavorite(ref, ctx);
-      return;
-    }
-    const preset = config.soloPresets.find((item) => selected.startsWith(`${item.key} · `));
-    if (!preset) return;
-    const ref = await chooseSoloPreset(preset, ctx);
-    if (ref) await applySolo(ref, ctx, { savePreset: preset.key });
+    const ref = await pickSolo(ctx);
+    if (!ref) return;
+    if (!await applySolo(ref, ctx)) return;
+    config.lastSolo = { ...ref };
+    const saveChoice = await askFavorite("solo", defaultSoloLabel(ref, ctx), ctx);
+    if (saveChoice) addFavorite({ ...saveChoice, kind: "solo", model: ref }, ctx);
+  };
+
+  const pickFusion = async (ctx: ExtensionContext): Promise<{ lead: ModelRef; sidekick: ModelRef } | undefined> => {
+    const leadModel = await selectModel(ctx, "Choose the lead model — talks with you, plans, reviews");
+    if (!leadModel) return undefined;
+    const leadEffort = await selectEffort(ctx, leadModel, "high");
+    if (!leadEffort) return undefined;
+    const sidekickModel = await selectModel(ctx, "Choose the sidekick model");
+    if (!sidekickModel) return undefined;
+    const sidekickEffort = await selectEffort(ctx, sidekickModel, "high");
+    if (!sidekickEffort) return undefined;
+    return { lead: refFor(leadModel, leadEffort), sidekick: refFor(sidekickModel, sidekickEffort) };
   };
 
   const pairPicker = async (ctx: ExtensionContext) => {
-    const options = [
-      ...await Promise.all(config.pairPresets.map(async (preset) => {
-        const lead = await resolve(preset.lead, ctx);
-        const sidekickModel = await resolve(preset.sidekick, ctx);
-        const unavailable = [lead, sidekickModel].filter((result) => !result.ok);
-        return `${preset.key} · ${preset.label}${unavailable.length ? ` (unavailable: ${unavailable.map((result) => result.reason).join(", ")})` : ""}`;
-      })),
-      "Custom pair…",
-    ];
-    const selected = await ctx.ui.select("Choose a Fusion pair", options);
-    if (!selected) return;
-    if (selected === "Custom pair…") {
-      const leadModel = await selectModel(ctx, "Choose a lead model");
-      if (!leadModel) return;
-      const leadEffort = await selectEffort(ctx, leadModel, "high");
-      const sidekickModel = await selectModel(ctx, "Choose a sidekick model");
-      if (!sidekickModel) return;
-      const sidekickEffort = await selectEffort(ctx, sidekickModel, "high");
-      const lead = { provider: leadModel.provider, id: leadModel.id, effort: leadEffort };
-      const sidekickRef = { provider: sidekickModel.provider, id: sidekickModel.id, effort: sidekickEffort };
-      if (await applyFusion(lead, sidekickRef, ctx)) await savePairFavorite(lead, sidekickRef, ctx);
+    const pair = await pickFusion(ctx);
+    if (!pair) return;
+    if (!await applyFusion(pair.lead, pair.sidekick, ctx)) return;
+    const saveChoice = await askFavorite("fusion", defaultFusionLabel(pair.lead, pair.sidekick, ctx), ctx);
+    if (saveChoice) addFavorite({ ...saveChoice, kind: "fusion", lead: pair.lead, sidekick: pair.sidekick }, ctx);
+  };
+
+  const onboard = async (ctx: ExtensionContext) => {
+    if (adapter.listAvailableModels(ctx).length === 0) {
+      notify(ctx, "No signed-in models yet. Run /login to sign in to a provider, then run /fusion again.", "warning");
       return;
     }
-    const preset = config.pairPresets.find((item) => selected.startsWith(`${item.key} · `));
-    if (!preset) return;
-    const pair = await choosePairPreset(preset, ctx);
-    if (pair) await applyFusion(pair.lead, pair.sidekick, ctx, { savePreset: preset.key });
+    const intro = await ctx.ui.select(
+      "Welcome to pi-fusion",
+      [`${LEAD_ROLE} ${SIDEKICK_ROLE}`, "Continue"],
+    );
+    if (!intro) return;
+    const pair = await pickFusion(ctx);
+    if (!pair) return;
+    const saveChoice = await askFavorite("fusion", defaultFusionLabel(pair.lead, pair.sidekick, ctx), ctx);
+    if (saveChoice === undefined) return;
+    if (!await applyFusion(pair.lead, pair.sidekick, ctx, { persist: false, record: false })) return;
+    if (saveChoice) config.favorites.push({ ...saveChoice, kind: "fusion", lead: pair.lead, sidekick: pair.sidekick });
+    config.onboarded = true;
+    save(ctx);
+    if (config.active) appendState(config.active);
+  };
+
+  const favoriteReadiness = async (favorite: Favorite, ctx: ExtensionContext): Promise<string> => {
+    const refs = favorite.kind === "solo" ? [favorite.model] : [favorite.lead, favorite.sidekick];
+    for (const ref of refs) {
+      if (!await adapter.hasAuth(ctx, ref.provider)) return `needs /login ${ref.provider}`;
+      if (!adapter.findModel(ctx, ref.provider, ref.id)) return "model unavailable";
+    }
+    return "ready";
   };
 
   const favoritePicker = async (ctx: ExtensionContext) => {
-    const presets = [
-      ...config.soloPresets.filter((preset) => config.favorites.includes(preset.key)).map((preset) => ({ type: "solo" as const, preset })),
-      ...config.pairPresets.filter((preset) => config.favorites.includes(preset.key)).map((preset) => ({ type: "pair" as const, preset })),
-    ];
-    if (presets.length === 0) {
-      notify(ctx, "No Fusion favorites yet.");
+    if (!ctx.hasUI) {
+      const labels = await Promise.all(config.favorites.map(async (favorite) => (
+        `${favorite.label} — ${await favoriteReadiness(favorite, ctx)}`
+      )));
+      notify(ctx, labels.join("\n") || "No favorites yet.");
       return;
     }
-    const options = presets.map(({ preset }) => `${preset.key} · ${preset.label}`);
-    const selected = await ctx.ui.select("Choose a Fusion favorite", options);
-    const index = selected ? options.indexOf(selected) : -1;
+    const labels = await Promise.all(config.favorites.map(async (favorite) => (
+      `${favorite.label} — ${await favoriteReadiness(favorite, ctx)}`
+    )));
+    const removeOption = "Remove a favorite";
+    const selected = await ctx.ui.select("Favorites", [...labels, removeOption]);
+    if (!selected) return;
+    if (selected === removeOption) {
+      if (!config.favorites.length) {
+        notify(ctx, "No favorites to remove.");
+        return;
+      }
+      const removeLabels = config.favorites.map((favorite) => `${favorite.label} · ${favorite.key}`);
+      const removeSelected = await ctx.ui.select("Choose a favorite to remove", removeLabels);
+      const index = removeLabels.indexOf(removeSelected ?? "");
+      if (index < 0) return;
+      const [removed] = config.favorites.splice(index, 1);
+      save(ctx);
+      notify(ctx, `Removed ${removed.label}.`);
+      return;
+    }
+    const index = labels.indexOf(selected);
     if (index < 0) return;
-    const item = presets[index];
-    if (item.type === "solo") {
-      const ref = await chooseSoloPreset(item.preset, ctx);
-      if (ref) await applySolo(ref, ctx, { savePreset: item.preset.key });
-    } else {
-      const pair = await choosePairPreset(item.preset, ctx);
-      if (pair) await applyFusion(pair.lead, pair.sidekick, ctx, { savePreset: item.preset.key });
+    const favorite = config.favorites[index];
+    if (favorite.kind === "solo") await applySolo(favorite.model, ctx);
+    else await applyFusion(favorite.lead, favorite.sidekick, ctx);
+  };
+
+  const toggleMode = async (ctx: ExtensionContext) => {
+    currentContext = ctx;
+    const transition = toggleModeState(config.active, config.lastFusion, currentModelRef(ctx));
+    if (transition.needsPair) {
+      if (!ctx.hasUI) {
+        notify(ctx, "Choose a lead and sidekick with /fusion pair before switching to Fusion.");
+      } else if (!config.onboarded) {
+        await onboard(ctx);
+      } else {
+        await pairPicker(ctx);
+      }
+      return;
+    }
+    if (transition.active?.mode === "solo") {
+      const priorPair = transition.lastFusion;
+      if (await applySolo(transition.active.model, ctx)) {
+        config.lastFusion = priorPair;
+        save(ctx);
+      }
+    } else if (transition.active?.mode === "fusion") {
+      await applyFusion(transition.active.lead, transition.active.sidekick, ctx);
+    }
+  };
+
+  const swapRoles = async (ctx: ExtensionContext) => {
+    if (handoffCount > 0) {
+      notify(ctx, "Cannot swap roles while the sidekick is working.", "warning");
+      return;
+    }
+    const swapped = swapFusion(config.active);
+    if (!swapped) {
+      notify(ctx, "Swap lead and sidekick is available only in Fusion mode.", "warning");
+      return;
+    }
+    if (await applyFusion(swapped.lead, swapped.sidekick, ctx)) {
+      notify(ctx, `Lead is now ${displayModel(swapped.lead, ctx)}, sidekick is now ${displayModel(swapped.sidekick, ctx)}.`);
     }
   };
 
   const subagentSettings = async (args: string[], ctx: ExtensionCommandContext) => {
-    if (args[0] === "max" && args[1]) {
+    if (args[0] === "max") {
       const value = Number(args[1]);
       if (!Number.isInteger(value) || value < 1 || value > 16) {
-        notify(ctx, "Subagent concurrency must be an integer from 1 to 16.", "warning");
+        notify(ctx, "Usage: /fusion subagents max <n>  e.g. /fusion subagents max 4", "warning");
         return;
       }
       config.subagents.maxConcurrent = value;
@@ -617,82 +631,231 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       updateTools(ctx);
       return;
     }
-    const role = config.subagents.roles[selected];
-    if (!role) return;
-    const enabled = await ctx.ui.confirm(`${selected} enabled?`, role.enabled ? "Currently enabled" : "Currently disabled");
-    const writable = await ctx.ui.confirm(`${selected} may write files?`, role.writable ? "Currently writable" : "Currently read-only");
-    const modelValue = await ctx.ui.input(`${selected} model ref (empty = inherit):`, role.model ? `${role.model.provider}/${role.model.id}:${role.model.effort}` : "");
-    const toolsValue = await ctx.ui.input(`${selected} tool allowlist:`, role.tools.join(","));
-    if (modelValue === undefined || toolsValue === undefined) return;
-    const chosenModel = modelValue.trim() ? parseModelRef(modelValue.trim(), "high") : undefined;
-    if (modelValue.trim() && !chosenModel) {
-      notify(ctx, "Model references use provider/model-id[:effort].", "warning");
-      return;
-    }
-    config.subagents.roles[selected] = {
-      enabled,
-      writable,
-      model: chosenModel ?? null,
-      tools: toolsValue.split(",").map((name) => name.trim()).filter(Boolean),
+    const roleName = selected;
+    const current = config.subagents.roles[roleName];
+    if (!current) return;
+    const saveRole = (role: RoleConfig) => {
+      config.subagents.roles[roleName] = role;
+      config = validateConfig(config);
+      save(ctx);
+      updateTools(ctx);
     };
-    config = validateConfig(config);
-    save(ctx);
-    updateTools(ctx);
+    const inheritedModel = () => config.active?.mode === "fusion"
+      ? config.active.sidekick
+      : config.active?.mode === "solo" ? config.active.model : currentModelRef(ctx);
+    const toolDescriptions: Record<string, string> = {
+      read: "read files",
+      grep: "search text",
+      find: "find files",
+      ls: "list directories",
+      edit: "edit files",
+      write: "create files",
+      bash: "run shell commands",
+      powershell: "run shell commands",
+    };
+    while (true) {
+      const role = config.subagents.roles[roleName];
+      const enabledOption = `Enabled ${role.enabled ? "on" : "off"}`;
+      const action = await ctx.ui.select(`${roleName} role`, ["Model", "Effort", "Tools", enabledOption, "Back"]);
+      if (!action || action === "Back") return;
+      if (action === "Model") {
+        const defaultOption = config.active?.mode === "fusion"
+          ? "Use the sidekick's model (default)"
+          : "Use the current model";
+        const choice = await ctx.ui.select(`${roleName} model`, [defaultOption, "Choose a model…"]);
+        if (!choice) continue;
+        if (choice === defaultOption) {
+          saveRole({ ...role, model: null });
+          continue;
+        }
+        const model = await selectModel(ctx, `Choose a model for ${roleName}`);
+        if (!model) continue;
+        const effort = role.model?.effort ?? inheritedModel()?.effort ?? "high";
+        saveRole({ ...role, model: refFor(model, clampEffort(model, effort, (candidate) => adapter.supportedEfforts(candidate))) });
+        continue;
+      }
+      if (action === "Effort") {
+        const ref = role.model ?? inheritedModel();
+        if (!ref) {
+          notify(ctx, "Choose a model before setting its effort.", "warning");
+          continue;
+        }
+        const model = adapter.findModel(ctx, ref.provider, ref.id);
+        if (!model) {
+          notify(ctx, `Run /login ${ref.provider} to sign in, then choose this model again.`, "warning");
+          continue;
+        }
+        const effort = await selectEffort(ctx, model, ref.effort);
+        if (effort) saveRole({ ...role, model: { ...ref, effort } });
+        continue;
+      }
+      if (action === "Tools") {
+        const tools = ["read", "grep", "find", "ls", "edit", "write", "bash", "powershell"];
+        while (true) {
+          const currentRole = config.subagents.roles[roleName];
+          const toolOptions = tools.map((tool) => (
+            `${currentRole.tools.includes(tool) ? "[x]" : "[ ]"} ${tool} — ${toolDescriptions[tool]}`
+          ));
+          const choice = await ctx.ui.select(`${roleName} tools`, [...toolOptions, "Done"]);
+          if (!choice || choice === "Done") break;
+          const index = toolOptions.indexOf(choice);
+          if (index < 0) continue;
+          const tool = tools[index];
+          const enabling = !currentRole.tools.includes(tool);
+          if (enabling && (tool === "edit" || tool === "write") && !currentRole.writable) {
+            const confirmed = await ctx.ui.confirm(
+              "Enable file changes?",
+              "This role will be able to change files and must take the workspace writer lock",
+            );
+            if (!confirmed) continue;
+          }
+          if (enabling && (tool === "bash" || tool === "powershell")
+            && (roleName === "explorer" || roleName === "reviewer")) {
+            const confirmed = await ctx.ui.confirm(
+              "Enable shell access?",
+              "This role will be able to run shell commands and must take the workspace writer lock.",
+            );
+            if (!confirmed) continue;
+          }
+          saveRole(toggleRoleTool(roleName, currentRole, tool, enabling));
+        }
+        continue;
+      }
+      if (action === enabledOption) {
+        saveRole({ ...role, enabled: !role.enabled });
+      }
+    }
   };
 
   const showFavorites = async (ctx: ExtensionCommandContext) => {
     await favoritePicker(ctx);
   };
 
+  const agentUsageLines = (ctx: ExtensionContext): string[] => {
+    const entries = ctx.sessionManager.getEntries();
+    const totals = new Map<string, { input: number; output: number; cost: number }>();
+    for (const entry of entries) {
+      if (entry.type === "message" && entry.message.role === "assistant") {
+        const agent = config.active?.mode === "fusion" ? "lead" : "solo";
+        const total = totals.get(agent) ?? { input: 0, output: 0, cost: 0 };
+        total.input += entry.message.usage.input;
+        total.output += entry.message.usage.output;
+        total.cost += entry.message.usage.cost.total;
+        totals.set(agent, total);
+        continue;
+      }
+      if (entry.type !== "usage" || !entry.kind.startsWith("fusion-")) continue;
+      const agent = `${entry.kind.replace("fusion-", "")}${entry.note ? ` (${entry.note})` : ""}`;
+      const total = totals.get(agent) ?? { input: 0, output: 0, cost: 0 };
+      total.input += entry.usage.input;
+      total.output += entry.usage.output;
+      total.cost += entry.usage.cost.total;
+      totals.set(agent, total);
+    }
+    if (!totals.size) return ["Agent usage: none"];
+    return [
+      "Agent usage:",
+      ...[...totals.entries()].map(([agent, total]) => (
+        `${agent} · input ${total.input} · output ${total.output} · ${formatCost(total.cost)}`
+      )),
+    ];
+  };
+
+  const statusLines = (ctx: ExtensionContext): string[] => {
+    const lines = [`Mode: ${config.active?.mode === "fusion" ? "Fusion" : "Solo"}`];
+    if (config.active?.mode === "fusion") {
+      const lead = adapter.findModel(ctx, config.active.lead.provider, config.active.lead.id);
+      const sidekickModel = adapter.findModel(ctx, config.active.sidekick.provider, config.active.sidekick.id);
+      lines.push(
+        `Lead: ${lead?.name ?? config.active.lead.id} · provider ${config.active.lead.provider} · effort ${config.active.lead.effort} · ${LEAD_ROLE}`,
+        `Sidekick: ${sidekickModel?.name ?? config.active.sidekick.id} · provider ${config.active.sidekick.provider} · effort ${config.active.sidekick.effort} · ${SIDEKICK_ROLE}`,
+      );
+    } else {
+      const ref = config.active?.mode === "solo" ? config.active.model : currentModelRef(ctx);
+      if (ref) {
+        const model = adapter.findModel(ctx, ref.provider, ref.id);
+        lines.push(`Model: ${model?.name ?? ref.id} · provider ${ref.provider} · effort ${ref.effort} · ${SOLO_MODE}`);
+      } else {
+        lines.push(`Model: no model · ${SOLO_MODE}`);
+      }
+    }
+    const providers = [...new Set(adapter.listAvailableModels(ctx).map((model) => model.provider))].sort();
+    lines.push(`Signed-in providers: ${providers.join(", ") || "none"}`);
+    const allJobs = jobs.list();
+    lines.push("Jobs:");
+    lines.push(...(allJobs.length
+      ? allJobs.map((job) => `${jobLine(job)} · ${job.usage.input} in / ${job.usage.output} out tokens`)
+      : ["No jobs"]));
+    lines.push(...agentUsageLines(ctx));
+    return lines;
+  };
+
+  const showJobDetails = async (initialJob: JobRecord, ctx: ExtensionContext) => {
+    let job = initialJob;
+    while (true) {
+      const modelName = jobSpecs.get(job.id)?.model.name ?? jobSpecs.get(job.id)?.model.id ?? "model";
+      const detailLines = formatJobDetails(job, modelName).split("\n");
+      const action = await ctx.ui.select(`Job #${job.id}`, [...detailLines, "Cancel", "Resume", "View full result", "Back"]);
+      if (!action || action === "Back") return;
+      if (action === "Cancel") {
+        const cancelled = await jobs.cancel(job.id);
+        notify(ctx, cancelled ? `Cancelled job #${job.id}.` : `Job #${job.id} cannot be cancelled.`);
+      } else if (action === "Resume") {
+        const message = await ctx.ui.input("Resume message:", "Continue from where you stopped.");
+        if (message === undefined) continue;
+        const resumed = await jobs.resume(job.id, message || undefined);
+        notify(ctx, resumed ? `Queued job #${job.id} for resume.` : `Job #${job.id} cannot be resumed.`);
+      } else if (action === "View full result") {
+        notify(ctx, job.result ?? job.error ?? "No result is available yet.");
+      }
+      job = jobs.get(job.id) ?? job;
+      refreshUi(ctx);
+    }
+  };
+
   const showJobs = async (ctx: ExtensionCommandContext) => {
     const availableJobs = jobs.list();
-    if (availableJobs.length === 0) {
+    if (!availableJobs.length) {
       notify(ctx, "No subagent jobs in this session.");
       return;
     }
+    const labels = availableJobs.map((job) => jobLine(job));
     if (!ctx.hasUI) {
-      notify(ctx, availableJobs.map(jobLine).join("\n"));
+      notify(ctx, labels.join("\n"));
       return;
     }
-    const selected = await ctx.ui.select("Fusion jobs", availableJobs.map(jobLine));
-    const job = availableJobs.find((item) => jobLine(item) === selected);
-    if (!job) return;
-    const action = await ctx.ui.select(`Job ${job.id}: ${job.status}`, ["View details", "Cancel", "Resume", "Back"]);
-    if (!action || action === "Back") return;
-    if (action === "Cancel") {
-      await jobs.cancel(job.id);
-      notify(ctx, `Cancelled job ${job.id}.`);
-    } else if (action === "Resume") {
-      const message = await ctx.ui.input("Resume message:", "Continue from where you stopped.");
-      const resumed = await jobs.resume(job.id, message ?? undefined);
-      notify(ctx, resumed ? `Queued job ${job.id} for resume.` : `Job ${job.id} cannot be resumed.`);
-    } else {
-      notify(ctx, `${jobLine(job)}\nTokens: ${job.usage.input + job.usage.output} · cost $${job.usage.costUsd.toFixed(6)}\n${job.result ?? job.error ?? ""}`);
-    }
-    refreshUi(ctx);
+    const selected = await ctx.ui.select("Subagent jobs", labels);
+    const index = labels.indexOf(selected ?? "");
+    if (index >= 0) await showJobDetails(availableJobs[index], ctx);
   };
 
-  const showStats = (ctx: ExtensionContext) => {
-    const entries = ctx.sessionManager.getEntries();
-    const rows = entries.flatMap((entry) => {
-      if (entry.type !== "usage" || !entry.kind.startsWith("fusion-")) return [];
-      return [{
-        agent: entry.kind.replace("fusion-", ""),
-        note: entry.note ?? "",
-        provider: entry.provider,
-        model: entry.model,
-        tokens: entry.usage.input + entry.usage.output,
-        cost: entry.usage.cost.total,
-      }];
-    });
-    if (rows.length === 0) {
-      notify(ctx, "No Fusion usage recorded in this session.");
+  const showStatus = async (ctx: ExtensionContext) => {
+    if (!ctx.hasUI) {
+      notify(ctx, statusLines(ctx).join("\n"));
       return;
     }
-    const text = rows.map((row) => (
-      `${row.agent}${row.note ? ` (${row.note})` : ""} · ${row.provider}/${row.model} · ${row.tokens} tokens · $${row.cost.toFixed(6)}`
-    )).join("\n");
-    notify(ctx, text);
+    const swapOption = "Swap lead and sidekick";
+    while (true) {
+      const currentLines = statusLines(ctx);
+      const currentJobs = jobs.list();
+      const jobLabels = currentJobs.map((job) => jobLine(job));
+      const actions = [...(config.active?.mode === "fusion" ? [swapOption] : []), "Close"];
+      const selected = await ctx.ui.select("pi-fusion status", [...currentLines, ...jobLabels, ...actions]);
+      if (!selected || selected === "Close") return;
+      if (selected === swapOption) {
+        await swapRoles(ctx);
+        continue;
+      }
+      const jobIndex = jobLabels.indexOf(selected);
+      if (jobIndex >= 0) {
+        await showJobDetails(currentJobs[jobIndex], ctx);
+        continue;
+      }
+    }
+  };
+
+  const showStats = async (ctx: ExtensionContext) => {
+    await showStatus(ctx);
   };
 
   const runCommand = async (argsText: string, ctx: ExtensionCommandContext) => {
@@ -704,42 +867,69 @@ export default function fusionExtension(pi: ExtensionAPI): void {
         notify(ctx, statusText(ctx));
         return;
       }
-      const choice = await ctx.ui.select("Fusion", [
-        "Solo",
-        "Fusion (lead + sidekick)",
-        "Favorites",
-        "Subagents",
-        "Settings",
-        "Status",
-      ]);
-      if (choice === "Solo") await soloPicker(ctx);
-      else if (choice === "Fusion (lead + sidekick)") await pairPicker(ctx);
+      if (!config.onboarded) {
+        await onboard(ctx);
+        return;
+      }
+      const fusionOption = `Fusion — lead + sidekick — ${LEAD_ROLE} ${SIDEKICK_ROLE}`;
+      const soloOption = `Solo — one model — ${SOLO_MODE}`;
+      const swapOption = "Swap lead and sidekick";
+      const options = [fusionOption, soloOption];
+      if (config.active?.mode === "fusion") options.push(swapOption);
+      options.push("Favorites", "Subagents", "Settings", "Status");
+      const choice = await ctx.ui.select("pi-fusion", options);
+      if (choice === fusionOption) await pairPicker(ctx);
+      else if (choice === soloOption) await soloPicker(ctx);
+      else if (choice === swapOption) await swapRoles(ctx);
       else if (choice === "Favorites") await favoritePicker(ctx);
       else if (choice === "Subagents") await subagentSettings([], ctx);
-      else if (choice === "Status") notify(ctx, statusText(ctx));
+      else if (choice === "Status") await showStatus(ctx);
       else if (choice === "Settings") {
-        const setting = await ctx.ui.select("Fusion settings", ["Lead tools", "Handoff timeout", "ChatGPT provider", "Back"]);
+        const setting = await ctx.ui.select("pi-fusion settings", ["Lead tools", "Handoff timeout", "Keyboard shortcuts", "Back"]);
         if (setting === "Lead tools") {
           const selectedTools = await ctx.ui.select("Lead tools", ["full", "read-only"]);
-          if (selectedTools === "full" || selectedTools === "read-only") config.leadTools = selectedTools;
-          save(ctx);
-          updateTools(ctx);
+          if (selectedTools === "full" || selectedTools === "read-only") {
+            config.leadTools = selectedTools;
+            save(ctx);
+            updateTools(ctx);
+          }
         } else if (setting === "Handoff timeout") {
-          const value = await ctx.ui.input("Handoff timeout in seconds:", String(config.handoffTimeoutSec));
-          const timeout = Number(value);
-          if (Number.isFinite(timeout) && timeout > 0) {
-            config.handoffTimeoutSec = Math.trunc(timeout);
+          const labels = [...HANDOFF_TIMEOUT_OPTIONS.map((option) => option.label), "Custom…"];
+          const selected = await ctx.ui.select("Handoff timeout", labels);
+          if (!selected) return;
+          let seconds = timeoutForOption(selected);
+          if (selected === "Custom…") {
+            const value = await ctx.ui.input("Handoff timeout in minutes:", String(config.handoffTimeoutSec / 60));
+            if (value === undefined) return;
+            const minutes = Number(value);
+            if (Number.isFinite(minutes) && minutes > 0) seconds = Math.round(minutes * 60);
+            else notify(ctx, "Enter a timeout greater than zero minutes.", "warning");
+          }
+          if (seconds) {
+            config.handoffTimeoutSec = seconds;
             save(ctx);
           }
-        } else if (setting === "ChatGPT provider") {
-          await chooseChatGptProvider(ctx);
+        } else if (setting === "Keyboard shortcuts") {
+          const toggleModeKey = await ctx.ui.input("Toggle mode shortcut:", config.shortcuts.toggleMode);
+          if (toggleModeKey === undefined || !toggleModeKey.trim()) {
+            if (toggleModeKey !== undefined) notify(ctx, "Shortcut keys cannot be empty.", "warning");
+            return;
+          }
+          const swapRolesKey = await ctx.ui.input("Swap roles shortcut:", config.shortcuts.swapRoles);
+          if (swapRolesKey === undefined || !swapRolesKey.trim()) {
+            if (swapRolesKey !== undefined) notify(ctx, "Shortcut keys cannot be empty.", "warning");
+            return;
+          }
+          config.shortcuts = { toggleMode: toggleModeKey.trim(), swapRoles: swapRolesKey.trim() };
+          save(ctx);
+          notify(ctx, "Keyboard shortcuts saved. Run /reload to activate them.");
         }
       }
       return;
     }
 
     if (command === "status") {
-      notify(ctx, statusText(ctx));
+      await showStatus(ctx);
       return;
     }
     if (command === "path") {
@@ -749,7 +939,7 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       return;
     }
     if (command === "stats") {
-      showStats(ctx);
+      await showStats(ctx);
       return;
     }
     if (command === "jobs") {
@@ -767,7 +957,7 @@ export default function fusionExtension(pi: ExtensionAPI): void {
     if (command === "lead-tools") {
       const value = args[1];
       if (value !== "full" && value !== "read-only") {
-        notify(ctx, "Usage: /fusion lead-tools <full|read-only>", "warning");
+        notify(ctx, "Usage: /fusion lead-tools <full|read-only>  e.g. /fusion lead-tools read-only", "warning");
         return;
       }
       config.leadTools = value;
@@ -776,23 +966,29 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       notify(ctx, `Lead tools set to ${value}.`);
       return;
     }
-    if (command === "chatgpt-provider") {
-      const provider = args[1];
-      if (args.length > 2 || (provider !== undefined && provider !== "openai" && provider !== "openai-codex")) {
-        notify(ctx, "Usage: /fusion chatgpt-provider <openai|openai-codex>", "warning");
+    if (command === "swap") {
+      await swapRoles(ctx);
+      return;
+    }
+    if (command === "mode") {
+      await toggleMode(ctx);
+      return;
+    }
+    if (command === "timeout") {
+      const minutes = Number(args[1]);
+      if (args.length !== 2 || !Number.isFinite(minutes) || minutes <= 0) {
+        notify(ctx, "Usage: /fusion timeout <minutes>  e.g. /fusion timeout 30", "warning");
         return;
       }
-      if (!provider) {
-        await chooseChatGptProvider(ctx);
-        return;
-      }
-      applyChatGptProvider(provider, ctx);
+      config.handoffTimeoutSec = Math.round(minutes * 60);
+      save(ctx);
+      notify(ctx, `Handoff timeout set to ${formatDuration(config.handoffTimeoutSec * 1000)}.`);
       return;
     }
     if (command === "effort") {
       const effortCommand = parseEffortCommand(args[1], args[2]);
-      if (!effortCommand) {
-        notify(ctx, "Usage: /fusion effort <lead|sidekick|roleName> <level>", "warning");
+      if (!effortCommand || args.length !== 3) {
+        notify(ctx, "Usage: /fusion effort <lead|sidekick|role> <level>  e.g. /fusion effort lead high", "warning");
         return;
       }
       const { roleName, effort } = effortCommand;
@@ -835,24 +1031,25 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       updateTools(ctx);
       return;
     }
-    if (command === "off") {
-      const current = currentModelRef(ctx);
-      if (current) await applySolo(current, ctx);
-      return;
-    }
     if (command === "solo") {
       const key = args[1];
       if (!key) {
         await soloPicker(ctx);
         return;
       }
-      const preset = config.soloPresets.find((item) => item.key === key);
-      const ref = preset?.model ?? parseModelRef(key);
+      const favorite = config.favorites.find((item) => item.key === key && item.kind === "solo");
+      const ref = favorite?.kind === "solo" ? favorite.model : parseModelRef(key);
       if (!ref) {
-        notify(ctx, "Usage: /fusion solo <presetKey|provider/model-id[:effort]>", "warning");
+        notify(ctx, "Usage: /fusion solo <favorite|provider/model[:effort]>  e.g. /fusion solo provider/model:high", "warning");
         return;
       }
-      await applySolo(ref, ctx, preset ? { savePreset: preset.key } : {});
+      if (favorite) {
+        await applySolo(ref, ctx);
+        return;
+      }
+      if (!await applySolo(ref, ctx)) return;
+      const saveChoice = await askFavorite("solo", defaultSoloLabel(ref, ctx), ctx);
+      if (saveChoice) addFavorite({ ...saveChoice, kind: "solo", model: ref }, ctx);
       return;
     }
     if (command === "pair") {
@@ -861,21 +1058,25 @@ export default function fusionExtension(pi: ExtensionAPI): void {
         return;
       }
       const key = args[1];
-      const preset = config.pairPresets.find((item) => item.key === key);
-      if (preset && args.length === 2) {
-        await applyFusion(preset.lead, preset.sidekick, ctx, { savePreset: preset.key });
+      const favorite = config.favorites.find((item) => item.key === key && item.kind === "fusion");
+      if (favorite?.kind === "fusion" && args.length === 2) {
+        await applyFusion(favorite.lead, favorite.sidekick, ctx);
         return;
       }
       const lead = parseModelRef(args[1]);
       const sidekickRef = parseModelRef(args[2] ?? "");
       if (!lead || !sidekickRef || args.length !== 3) {
-        notify(ctx, "Usage: /fusion pair <pairKey> or /fusion pair <provider/model[:effort]> <provider/model[:effort]>", "warning");
+        notify(ctx, "Usage: /fusion pair <favorite> or <lead> <sidekick>  e.g. /fusion pair provider/lead:high provider/helper:medium", "warning");
         return;
       }
-      await applyFusion(lead, sidekickRef, ctx);
+      if (!await applyFusion(lead, sidekickRef, ctx)) return;
+      const saveChoice = await askFavorite("fusion", defaultFusionLabel(lead, sidekickRef, ctx), ctx);
+      if (saveChoice) {
+        addFavorite({ ...saveChoice, kind: "fusion", lead, sidekick: sidekickRef }, ctx);
+      }
       return;
     }
-    notify(ctx, "Unknown Fusion command. Try /fusion for the selector or /fusion status.", "warning");
+    notify(ctx, "Unknown pi-fusion command. Try /fusion for the menu or /fusion status.", "warning");
   };
 
   const tools = adapter.createTools({
@@ -888,24 +1089,38 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       const names = pi.getAllTools().map((tool) => tool.name);
       const shell = names.includes("bash") ? "bash" : names.includes("powershell") ? "powershell" : undefined;
       const codingTools = allowedTools(["read", ...(shell ? [shell] : []), "edit", "write", "grep", "find", "ls"], names);
-      return sidekick.run({
-        cwd: ctx.cwd,
-        piSessionId: ctx.sessionManager.getSessionId(),
-        agentDir,
-        sessionsDir: paths.sessions,
-        model: resolved.model,
-        modelRef: { ...config.active.sidekick, effort: resolved.effort },
-        brief,
-        tools: codingTools,
-        trustedProject: ctx.isProjectTrusted(),
-        timeoutSec: config.handoffTimeoutSec,
-        signal: invocation.signal,
-        onProgress: (message) => {
-          ctx.ui.setStatus("fusion", `Fusion · sidekick ${message}`);
-          invocation.onUpdate?.({ content: [{ type: "text", text: message }], details: undefined });
-        },
-        adapterContext: ctx,
-      });
+      handoffCount += 1;
+      if (handoffCount === 1) {
+        handoffStartedAt = Date.now();
+        handoffProgress = "working";
+        ctx.ui.setWorkingMessage("Sidekick working…");
+      }
+      refreshUi(ctx);
+      try {
+        return await sidekick.run({
+          cwd: ctx.cwd,
+          piSessionId: ctx.sessionManager.getSessionId(),
+          agentDir,
+          sessionsDir: paths.sessions,
+          model: resolved.model,
+          modelRef: { ...config.active.sidekick, effort: resolved.effort },
+          brief,
+          tools: codingTools,
+          trustedProject: ctx.isProjectTrusted(),
+          timeoutSec: config.handoffTimeoutSec,
+          signal: invocation.signal,
+          onProgress: (message) => {
+            handoffProgress = message;
+            refreshUi(ctx);
+            invocation.onUpdate?.({ content: [{ type: "text", text: message }], details: undefined });
+          },
+          adapterContext: ctx,
+        });
+      } finally {
+        handoffCount = Math.max(0, handoffCount - 1);
+        if (handoffCount === 0) ctx.ui.setWorkingMessage("");
+        refreshUi(ctx);
+      }
     },
     async subagent(roleName, task, background, invocation: FusionToolInvocation) {
       const ctx = invocation.ctx;
@@ -955,9 +1170,10 @@ export default function fusionExtension(pi: ExtensionAPI): void {
         writable: role.writable,
         background,
         signal: invocation.signal,
-        onProgress: background
-          ? undefined
-          : (message) => invocation.onUpdate?.({ content: [{ type: "text", text: message }], details: undefined }),
+        onProgress: (message) => {
+          refreshUi(ctx);
+          if (!background) invocation.onUpdate?.({ content: [{ type: "text", text: message }], details: undefined });
+        },
       });
       refreshUi(ctx);
       if (background) {
@@ -993,8 +1209,22 @@ export default function fusionExtension(pi: ExtensionAPI): void {
   for (const tool of tools) pi.registerTool(tool);
 
   pi.registerCommand("fusion", {
-    description: "Configure Solo, Fusion, ChatGPT provider, subagents, and background jobs",
+    description: "Set up pi-fusion, choose models, and manage subagents and jobs",
     handler: runCommand,
+    getArgumentCompletions: (prefix) => getArgumentCompletions(
+      prefix,
+      config.favorites,
+      Object.keys(config.subagents.roles),
+    ),
+  });
+
+  pi.registerShortcut(config.shortcuts.toggleMode as never, {
+    description: "Toggle between Solo and Fusion",
+    handler: async (ctx: ExtensionContext) => toggleMode(ctx),
+  });
+  pi.registerShortcut(config.shortcuts.swapRoles as never, {
+    description: "Swap lead and sidekick",
+    handler: async (ctx: ExtensionContext) => swapRoles(ctx),
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -1018,6 +1248,7 @@ export default function fusionExtension(pi: ExtensionAPI): void {
       effort: (ctx.thinkingLevel as Effort | undefined) ?? "medium",
     };
     config.active = { mode: "solo", model: next };
+    config.lastSolo = { ...next };
     save(ctx);
     appendState(config.active);
     updateTools(ctx);
@@ -1044,7 +1275,11 @@ export default function fusionExtension(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event, ctx) => {
+    if (activityTimer) clearInterval(activityTimer);
+    activityTimer = undefined;
+    ctx.ui.setWidget("fusion-activity", undefined);
+    ctx.ui.setStatus("fusion", undefined);
     await jobs.dispose();
     await sidekick.dispose();
   });

@@ -27,6 +27,7 @@ class RpcProcess {
   private readonly waiters: Array<{ predicate: (record: unknown) => boolean; resolve(record: unknown): void; reject(error: Error): void }> = [];
   private readonly process: ChildProcessWithoutNullStreams;
   private requestNumber = 0;
+  private readonly autoUi: boolean;
 
   constructor(
     agentDir: string | undefined,
@@ -35,7 +36,9 @@ class RpcProcess {
     environment: NodeJS.ProcessEnv = process.env,
     useAgentDirFlag = true,
     sessionFile?: string,
+    autoUi = true,
   ) {
+    this.autoUi = autoUi;
     const args = [
       piCli,
       "--mode", "rpc",
@@ -62,6 +65,23 @@ class RpcProcess {
           continue;
         }
         this.records.push(record);
+        if (this.autoUi && record !== null && typeof record === "object") {
+          const ui = record as { type?: string; id?: string; method?: string; options?: string[] };
+          if (ui.type === "extension_ui_request" && ui.id) {
+            if (ui.method === "select") {
+              const value = ui.options?.includes("No")
+                ? "No"
+                : ui.options?.includes("Close") ? "Close"
+                  : ui.options?.includes("Continue") ? "Continue"
+                    : ui.options?.includes("high") ? "high" : ui.options?.[0];
+              this.respondUi(ui.id, value);
+            } else if (ui.method === "confirm") {
+              this.respondUi(ui.id, undefined, false);
+            } else if (ui.method === "input") {
+              this.respondUi(ui.id, undefined, false, true);
+            }
+          }
+        }
         for (let index = this.waiters.length - 1; index >= 0; index -= 1) {
           const waiter = this.waiters[index];
           if (waiter.predicate(record)) {
@@ -74,6 +94,10 @@ class RpcProcess {
     this.process.on("exit", () => {
       for (const waiter of this.waiters.splice(0)) waiter.reject(new Error("Pi RPC process exited."));
     });
+  }
+
+  respondUi(id: string, value?: string, confirmed?: boolean, cancelled = false): void {
+    this.process.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id, value, confirmed, cancelled })}\n`);
   }
 
   waitFor(predicate: (record: unknown) => boolean, timeoutMs = 8000): Promise<unknown> {
@@ -179,6 +203,75 @@ test("Pi 1.12 RPC loads Fusion, prints the entry path, and leaves no command whe
   }
 });
 
+test("first-run onboarding chooses a pair and marks setup complete", { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(os.tmpdir(), "pi-fusion onboarding RPC "));
+  const cwd = join(root, "workspace");
+  const agentDir = join(root, "profile");
+  const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
+  mkdirSync(cwd, { recursive: true });
+  const rpc = new RpcProcess(agentDir, cwd, [fixture, entryPath], {
+    ...process.env,
+    PI_FUSION_FAKE_KEY: "test-auth",
+  });
+  try {
+    const response = await rpc.command("prompt", { message: "/fusion" });
+    assert.equal((response.data as { disposition?: string }).disposition, "handled");
+    const config = JSON.parse(readFileSync(join(agentDir, "fusion", "config.json"), "utf8")) as {
+      onboarded: boolean;
+      active: { mode: string } | null;
+      favorites: unknown[];
+    };
+    assert.equal(config.onboarded, true);
+    assert.equal(config.active?.mode, "fusion");
+    assert.deepEqual(config.favorites, []);
+  } finally {
+    await rpc.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("empty onboarding stays incomplete and model picker lists providers needing login", { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(os.tmpdir(), "pi-fusion login RPC "));
+  const cwd = join(root, "workspace");
+  const agentDir = join(root, "profile");
+  const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
+  mkdirSync(cwd, { recursive: true });
+  const environment = { ...process.env };
+  delete environment.PI_FUSION_FAKE_KEY;
+  const rpc = new RpcProcess(agentDir, cwd, [fixture, entryPath], environment, true, undefined, false);
+  try {
+    await rpc.command("prompt", { message: "/fusion" });
+    assert.ok(rpc.records.some((record) => JSON.stringify(record).includes(
+      "No signed-in models yet. Run /login to sign in to a provider, then run /fusion again.",
+    )));
+    assert.equal(existsSync(join(agentDir, "fusion", "config.json")), false);
+
+    const before = rpc.records.length;
+    const selection = rpc.command("prompt", { message: "/fusion solo" });
+    const first = await rpc.waitForAfter((record) => JSON.stringify(record).includes("Choose a Solo model"), before);
+    const firstRecord = first as { id: string; options: string[] };
+    assert.ok(firstRecord.options.includes("Show providers that need login…"));
+    rpc.respondUi(firstRecord.id, "Show providers that need login…");
+    const loginRequest = await rpc.waitForAfter(
+      (record) => JSON.stringify(record).includes("Providers that need login"),
+      rpc.records.length,
+    );
+    const loginRecord = loginRequest as { id: string; options: string[] };
+    assert.ok(loginRecord.options.some((option) => option === "openai — run /login openai"));
+    rpc.respondUi(loginRecord.id, loginRecord.options[0]);
+    const pickerAgain = await rpc.waitForAfter(
+      (record) => JSON.stringify(record).includes("Choose a Solo model"),
+      rpc.records.length,
+    ) as { id: string };
+    rpc.respondUi(pickerAgain.id, undefined, undefined, true);
+    await selection;
+    assert.ok(rpc.records.some((record) => JSON.stringify(record).includes("Run /login")));
+  } finally {
+    await rpc.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
 test("RPC mode switches /model to Solo, reports missing auth, and maps 429/403", { timeout: 30000 }, async () => {
   const root = mkdtempSync(join(os.tmpdir(), "pi-fusion error RPC "));
   const cwd = join(root, "workspace");
@@ -208,7 +301,7 @@ test("RPC mode switches /model to Solo, reports missing auth, and maps 429/403",
   let rpc: RpcProcess | undefined;
   try {
     rpc = new RpcProcess(agentDir, cwd, [fixture, entryPath], environment);
-    const pair = await rpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+    const pair = await rpc.command("prompt", { message: "/fusion pair openai/gpt-6.3-astra:high vercel-ai-gateway/deepseek/deepseek-v4.1-flash:high" });
     assert.equal((pair.data as { disposition?: string }).disposition, "handled");
     for (const [index, expected] of ["429", "403"].entries()) {
       const prompt = await rpc.promptAndSettle(`Error case ${expected}`);
@@ -238,11 +331,44 @@ test("RPC mode switches /model to Solo, reports missing auth, and maps 429/403",
   delete noAuthEnv.PI_FUSION_FAKE_KEY;
   const noAuthRpc = new RpcProcess(join(unauthenticated, "profile"), unauthCwd, [fixture, entryPath], noAuthEnv);
   try {
-    await noAuthRpc.command("prompt", { message: "/fusion solo astra" });
+    await noAuthRpc.command("prompt", { message: "/fusion solo openai/gpt-6.3-astra:high" });
     await noAuthRpc.waitFor((record) => JSON.stringify(record).includes("no usable credentials"), 5000);
   } finally {
     await noAuthRpc.close();
     rmSync(unauthenticated, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("RPC swap updates the active lead and status includes both role descriptions", { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(os.tmpdir(), "pi-fusion swap RPC "));
+  const cwd = join(root, "workspace");
+  const fixture = join(repoRoot, "test", "fixtures", "fake-providers.ts");
+  mkdirSync(cwd, { recursive: true });
+  const rpc = new RpcProcess(join(root, "profile"), cwd, [fixture, entryPath], {
+    ...process.env,
+    PI_FUSION_FAKE_KEY: "test-auth",
+  });
+  try {
+    await rpc.command("prompt", {
+      message: "/fusion pair openai/gpt-6.3-astra:high vercel-ai-gateway/deepseek/deepseek-v4.1-flash:low",
+    });
+    await rpc.command("prompt", { message: "/fusion swap" });
+    const state = await rpc.command("get_state");
+    assert.equal((state.data as { model?: { id?: string } }).model?.id, "deepseek/deepseek-v4.1-flash");
+    await rpc.command("prompt", { message: "/fusion mode" });
+    const solo = await rpc.command("get_state");
+    assert.equal((solo.data as { model?: { id?: string } }).model?.id, "deepseek/deepseek-v4.1-flash");
+    await rpc.command("prompt", { message: "/fusion mode" });
+    const restored = await rpc.command("get_state");
+    assert.equal((restored.data as { model?: { id?: string } }).model?.id, "deepseek/deepseek-v4.1-flash");
+    await rpc.command("prompt", { message: "/fusion status" });
+    const records = JSON.stringify(rpc.records);
+    assert.match(records, /pi-fusion status/);
+    assert.match(records, /Lead — talks with you, plans, makes the key decisions and reviews the work\./);
+    assert.match(records, /Sidekick — carries out the lead's instructions, runs the tests and reports back\./);
+  } finally {
+    await rpc.close();
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
@@ -272,7 +398,7 @@ test("RPC timeout preserves partial text and an interrupted handoff reuses its c
       PI_FUSION_FAKE_TRACE: traceFile,
       PI_FUSION_FAKE_KEY: "test-auth",
     });
-    await timeoutRpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+      await timeoutRpc.command("prompt", { message: "/fusion pair openai/gpt-6.3-astra:high vercel-ai-gateway/deepseek/deepseek-v4.1-flash:high" });
     await timeoutRpc.promptAndSettle("Timeout handoff");
     const timeoutMessages = await timeoutRpc.command("get_messages");
     assert.match(JSON.stringify(timeoutMessages.data), /timed out/);
@@ -305,7 +431,7 @@ test("RPC timeout preserves partial text and an interrupted handoff reuses its c
     PI_FUSION_FAKE_KEY: "test-auth",
   });
   try {
-    await resumeRpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+      await resumeRpc.command("prompt", { message: "/fusion pair openai/gpt-6.3-astra:high vercel-ai-gateway/deepseek/deepseek-v4.1-flash:high" });
     const firstPromptIndex = resumeRpc.records.length;
     await resumeRpc.command("prompt", { message: "First handoff, then interrupt." });
     await resumeRpc.waitForAfter((record) => (
@@ -353,7 +479,7 @@ test("RPC cancels one of two background jobs and delivers the other result", { t
     PI_FUSION_FAKE_KEY: "test-auth",
   });
   try {
-    await rpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+      await rpc.command("prompt", { message: "/fusion pair openai/gpt-6.3-astra:high vercel-ai-gateway/deepseek/deepseek-v4.1-flash:high" });
     const promptStart = rpc.records.length;
     const prompt = await rpc.promptAndSettle("Start two background jobs.");
     assert.equal((prompt.data as { disposition?: string }).disposition, "started");
@@ -416,18 +542,12 @@ test("installed extension is discovered from another cwd, reloads, restores mode
   try {
     const commands = await rpc.command("get_commands");
     assert.equal((commands.data as { commands?: Array<{ name: string }> }).commands?.some((item) => item.name === "fusion"), true);
-    await rpc.command("prompt", { message: "/fusion solo astra" });
-    const providerChange = await rpc.command("prompt", { message: "/fusion chatgpt-provider openai-codex" });
-    assert.equal((providerChange.data as { disposition?: string }).disposition, "handled");
+    await rpc.command("prompt", { message: "/fusion solo openai/gpt-6.3-astra:high" });
     const persisted = JSON.parse(readFileSync(join(agentDir, "fusion", "config.json"), "utf8")) as {
       version: number;
-      soloPresets: Array<{ key: string; model: { provider: string } }>;
-      pairPresets: Array<{ key: string; lead: { provider: string }; sidekick: { provider: string } }>;
       active: { mode: string; model?: { provider: string } } | null;
     };
-    assert.equal(persisted.version, 2);
-    assert.equal(persisted.soloPresets.find((preset) => preset.key === "astra")?.model.provider, "openai-codex");
-    assert.equal(persisted.pairPresets.find((preset) => preset.key === "astra+sol")?.lead.provider, "openai-codex");
+    assert.equal(persisted.version, 3);
     assert.equal(persisted.active?.mode === "solo" ? persisted.active.model?.provider : undefined, "openai");
     await rpc.command("prompt", { message: "/fusion path" });
     await rpc.waitFor((record) => recordMentionsPath(record, installedEntry));
@@ -488,7 +608,7 @@ test("read-only explorer cannot edit or run shell tools", { timeout: 30000 }, as
     PI_FUSION_FAKE_KEY: "test-auth",
   });
   try {
-    await rpc.command("prompt", { message: "/fusion pair astra+deepseek-tokenpass" });
+    await rpc.command("prompt", { message: "/fusion pair openai/gpt-6.3-astra:high vercel-ai-gateway/deepseek/deepseek-v4.1-flash:high" });
     await rpc.promptAndSettle("Test the read-only explorer.");
     assert.equal(readFileSync(target, "utf8"), "original");
     const messages = await rpc.command("get_messages");
@@ -529,6 +649,23 @@ test("a scripted fake provider completes one Fusion sidekick handoff", { timeout
     ],
     "vercel-ai-gateway": [text("Gateway sidekick report 2"), text("Gateway sidekick report 4")],
     "baseten": [text("Baseten sidekick report 3"), text("Baseten sidekick report 5")],
+  })}\n`, "utf8");
+  mkdirSync(join(agentDir, "fusion"), { recursive: true });
+  writeFileSync(join(agentDir, "fusion", "config.json"), `${JSON.stringify({
+    version: 3,
+    active: null,
+    onboarded: true,
+    favorites: [
+      { key: "astra", label: "Lead A", kind: "solo", model: { provider: "openai", id: "gpt-6.3-astra", effort: "high" } },
+      { key: "sol", label: "Lead B", kind: "solo", model: { provider: "openai", id: "gpt-6.2-sol", effort: "high" } },
+      { key: "deepseek-tokenpass", label: "Gateway", kind: "solo", model: { provider: "vercel-ai-gateway", id: "deepseek/deepseek-v4.1-flash", effort: "high" } },
+      { key: "deepseek-baseten", label: "Baseten", kind: "solo", model: { provider: "baseten", id: "deepseek-ai/DeepSeek-V4.1-Flash-1214", effort: "high" } },
+      { key: "astra+sol", label: "Cross provider A", kind: "fusion", lead: { provider: "openai", id: "gpt-6.3-astra", effort: "high" }, sidekick: { provider: "openai", id: "gpt-6.2-sol", effort: "high" } },
+      { key: "astra+deepseek-tokenpass", label: "Cross provider B", kind: "fusion", lead: { provider: "openai", id: "gpt-6.3-astra", effort: "high" }, sidekick: { provider: "vercel-ai-gateway", id: "deepseek/deepseek-v4.1-flash", effort: "high" } },
+      { key: "astra+deepseek-baseten", label: "Cross provider C", kind: "fusion", lead: { provider: "openai", id: "gpt-6.3-astra", effort: "high" }, sidekick: { provider: "baseten", id: "deepseek-ai/DeepSeek-V4.1-Flash-1214", effort: "high" } },
+      { key: "sol+deepseek-tokenpass", label: "Cross provider D", kind: "fusion", lead: { provider: "openai", id: "gpt-6.2-sol", effort: "high" }, sidekick: { provider: "vercel-ai-gateway", id: "deepseek/deepseek-v4.1-flash", effort: "high" } },
+      { key: "sol+deepseek-baseten", label: "Cross provider E", kind: "fusion", lead: { provider: "openai", id: "gpt-6.2-sol", effort: "high" }, sidekick: { provider: "baseten", id: "deepseek-ai/DeepSeek-V4.1-Flash-1214", effort: "high" } },
+    ],
   })}\n`, "utf8");
   const environment = {
     ...process.env,
@@ -576,7 +713,7 @@ test("a scripted fake provider completes one Fusion sidekick handoff", { timeout
       assert.equal(await rpc.lastAssistantText(), `Lead finished pair ${index + 1}.`);
     }
     await rpc.command("prompt", { message: "/fusion stats" });
-    const stats = await rpc.waitFor((record) => JSON.stringify(record).includes("10 tokens"), 5000);
+    const stats = await rpc.waitFor((record) => JSON.stringify(record).includes("Agent usage:"), 5000);
     assert.match(JSON.stringify(stats), /sidekick/i);
     const childSessions = fileContents(join(agentDir, "fusion", "sessions"));
     assert.ok(childSessions.some((contents) => contents.includes("OpenAI sidekick report 1")));
