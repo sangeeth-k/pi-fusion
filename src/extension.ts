@@ -1118,7 +1118,7 @@ export default function fusionExtension(pi: ExtensionAPI): void {
         });
       } finally {
         handoffCount = Math.max(0, handoffCount - 1);
-        if (handoffCount === 0) ctx.ui.setWorkingMessage("");
+        if (handoffCount === 0) ctx.ui.setWorkingMessage();
         refreshUi(ctx);
       }
     },
